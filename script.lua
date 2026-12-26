@@ -35,7 +35,7 @@ local CoreGui = cloneRef(game:GetService("CoreGui"))
 local GuiService = cloneRef(game:GetService("GuiService"))
 
 local LocalPlayer = Players.LocalPlayer
-local RawMouse = LocalPlayer and pcall(function() return LocalPlayer:GetMouse() end) and LocalPlayer:GetMouse() or nil
+local RawCam = RawWorkspace.CurrentCamera
 local Camera = Workspace.CurrentCamera
 
 local Env = {
@@ -229,7 +229,7 @@ local Config = {
     Aimbot = {
         Enabled = false,
         Mode = "SilentAim", -- "SilentAim" | "Camera" | "Mouse"
-        BindMode = "Always", -- "Always" | "Hold" | "Toggle"
+        BindMode = "Hold",  -- "Always" | "Hold" | "Toggle"
         Key = Enum.UserInputType.MouseButton2,
         AimPart = "Head",   -- "Head" | "Neck" | "Chest" | "Body" | "Feet" | "Closest"
         AdaptiveAim = true,
@@ -454,6 +454,9 @@ local Config = {
         VehicleFly = false,
         VehicleFlySpeed = 85,
         VehicleFlyNoclip = false,
+        PlayerFly = false,
+        PlayerFlySpeed = 60,
+        PlayerFlyNoclip = true,
 
         PanicMode = false,
         StreamProof = true,
@@ -490,6 +493,7 @@ local Config = {
         PanicMode = { Key = Enum.KeyCode.Delete, Mode = "Toggle" },
         Noclip = { Key = Enum.KeyCode.V, Mode = "Toggle" },
         VehicleFly = { Key = Enum.KeyCode.F4, Mode = "Toggle" },
+        PlayerFly = { Key = Enum.KeyCode.F, Mode = "Toggle" },
     },
 }
 
@@ -511,6 +515,7 @@ local Runtime = {
         PanicMode = { Holding = false, Toggled = false },
         Noclip = { Holding = false, Toggled = false },
         VehicleFly = { Holding = false, Toggled = false },
+        PlayerFly = { Holding = false, Toggled = false },
     },
     CurrentTarget = nil,      -- { Player, Part, Pos, ScreenDist }
     CurrentAimPoint = nil,
@@ -541,6 +546,10 @@ local Runtime = {
     VehicleFlyBV = nil,
     VehicleFlyBG = nil,
     VehicleFlyRoot = nil,
+    PlayerFlyBV = nil,
+    PlayerFlyBG = nil,
+    PlayerFlyRoot = nil,
+    OldNamecall = nil,
 
     Drawings = {
         FOV = nil,
@@ -1470,80 +1479,88 @@ do
         return bs.Holding
     end
 
-    -- Potassium Silent Aim __namecall & __index hooks (against un-cloneref'd RawWorkspace / RawCamera / RawMouse)
+    -- Potassium Silent Aim __namecall hook (un-cloneref'd RawWorkspace / RawCam, leaves __index & CameraModule untouched)
     if Env.HookMeta and Env.GetNamecall and Env.CheckCaller then
         local oldNamecall
+        local inHook = false
+
+        local function silentActive()
+            if Runtime.Unloaded or inHook or Config.Misc.PanicMode then return false end
+            if not Config.Aimbot.Enabled or Config.Aimbot.Mode ~= "SilentAim" then return false end
+            if not Runtime.CurrentAimPoint then return false end
+            return isAimbotActive()
+        end
+
+        -- Only redirect rays that actually belong to the local shooter. World rays, NPC AI rays and
+        -- camera/LOS rays share the same Raycast method and must pass through untouched.
+        local function isShotRay(origin, direction)
+            if typeof(origin) ~= "Vector3" or typeof(direction) ~= "Vector3" then return false end
+            if direction.Magnitude < 1 then return false end
+            local camPos = RawCam and RawCam.CFrame.Position or (Camera and Camera.CFrame.Position)
+            local char = LocalPlayer.Character
+            local charPos = char and (
+                (char:FindFirstChild("Head") and char.Head.Position)
+                or (char:FindFirstChild("HumanoidRootPart") and char.HumanoidRootPart.Position)
+            ) or camPos
+            if not camPos then return false end
+            if (origin - camPos).Magnitude > 14 and (origin - charPos).Magnitude > 14 then return false end
+            local look = RawCam and RawCam.CFrame.LookVector or (Camera and Camera.CFrame.LookVector)
+            return look ~= nil and direction.Unit:Dot(look) > 0.55
+        end
+
+        local function aimDirection(origin, dir)
+            local toTarget = Runtime.CurrentAimPoint - origin
+            local dist = toTarget.Magnitude
+            if dist < 0.01 then return dir end
+            return toTarget.Unit * math.max(dir.Magnitude, dist + 8)
+        end
+
         oldNamecall = Env.HookMeta(game, "__namecall", Env.NewCClosure(function(self, ...)
-            if not Runtime.Unloaded and not Env.CheckCaller()
-                and Config.Aimbot.Mode == "SilentAim"
-                and Runtime.CurrentAimPoint
-                and isAimbotActive() then
-                local method = Env.GetNamecall()
-                local targetPos = Runtime.CurrentAimPoint
-                if self == RawWorkspace then
-                    if method == "Raycast" then
-                        local args = { ... }
-                        if typeof(args[1]) == "Vector3" and typeof(args[2]) == "Vector3" and args[2].Magnitude >= 10 then
-                            local origin = args[1]
-                            local mag = args[2].Magnitude
-                            args[2] = (targetPos - origin).Unit * math.max(mag, (targetPos - origin).Magnitude + 8)
-                            return oldNamecall(self, table.unpack(args))
-                        end
-                    elseif method == "Spherecast" then
-                        local args = { ... }
-                        if typeof(args[1]) == "Vector3" and typeof(args[3]) == "Vector3" and args[3].Magnitude >= 10 then
-                            local origin = args[1]
-                            local mag = args[3].Magnitude
-                            args[3] = (targetPos - origin).Unit * math.max(mag, (targetPos - origin).Magnitude + 8)
-                            return oldNamecall(self, table.unpack(args))
-                        end
-                    elseif method == "FindPartOnRayWithIgnoreList" or method == "FindPartOnRay" or method == "FindPartOnRayWithWhitelist" then
-                        local args = { ... }
-                        if typeof(args[1]) == "Ray" and args[1].Direction.Magnitude >= 10 then
-                            local origin = args[1].Origin
-                            local mag = args[1].Direction.Magnitude
-                            args[1] = Ray.new(origin, (targetPos - origin).Unit * math.max(mag, (targetPos - origin).Magnitude + 8))
-                            return oldNamecall(self, table.unpack(args))
-                        end
+            if not silentActive() then
+                return oldNamecall(self, ...)
+            end
+
+            local method = Env.GetNamecall()
+            if self == RawWorkspace then
+                if method == "Raycast" or method == "Blockcast" or method == "Spherecast" then
+                    local args = table.pack(...)
+                    local dirIdx = (method == "Raycast") and 2 or 3
+                    if isShotRay(args[1], args[dirIdx]) then
+                        args[dirIdx] = aimDirection(args[1], args[dirIdx])
+                        inHook = true
+                        local result = oldNamecall(self, table.unpack(args, 1, args.n))
+                        inHook = false
+                        return result
                     end
-                elseif self == RawWorkspace.CurrentCamera and (method == "ScreenPointToRay" or method == "ViewportPointToRay") then
-                    local camPos = self.CFrame.Position
-                    return Ray.new(camPos, (targetPos - camPos).Unit)
+                elseif method == "FindPartOnRayWithIgnoreList" or method == "FindPartOnRay" or method == "FindPartOnRayWithWhitelist" then
+                    local args = table.pack(...)
+                    local ray = args[1]
+                    if typeof(ray) == "Ray" and isShotRay(ray.Origin, ray.Direction) then
+                        args[1] = Ray.new(ray.Origin, aimDirection(ray.Origin, ray.Direction))
+                        inHook = true
+                        local result = oldNamecall(self, table.unpack(args, 1, args.n))
+                        inHook = false
+                        return result
+                    end
+                end
+            elseif RawCam and self == RawCam and method == "ScreenPointToRay" then
+                local camPos = RawCam.CFrame.Position
+                local toTarget = Runtime.CurrentAimPoint - camPos
+                if toTarget.Magnitude > 0.01 then
+                    return Ray.new(camPos, toTarget.Unit)
                 end
             end
             return oldNamecall(self, ...)
         end))
-
-        local oldIndex
-        oldIndex = Env.HookMeta(game, "__index", Env.NewCClosure(function(self, key)
-            if not Runtime.Unloaded and not Env.CheckCaller()
-                and RawMouse and self == RawMouse
-                and Config.Aimbot.Mode == "SilentAim"
-                and Runtime.CurrentAimPoint
-                and isAimbotActive() then
-                local targetPos = Runtime.CurrentAimPoint
-                if key == "Hit" then
-                    local camPos = RawWorkspace.CurrentCamera and RawWorkspace.CurrentCamera.CFrame.Position or targetPos
-                    return CFrame.lookAt(targetPos, targetPos + (targetPos - camPos).Unit)
-                elseif key == "Target" and Runtime.CurrentTarget and Runtime.CurrentTarget.Part then
-                    return Runtime.CurrentTarget.Part
-                elseif key == "UnitRay" then
-                    local camPos = RawWorkspace.CurrentCamera and RawWorkspace.CurrentCamera.CFrame.Position or Vector3.zero
-                    return Ray.new(camPos, (targetPos - camPos).Unit)
-                end
-            end
-            return oldIndex(self, key)
-        end))
+        Runtime.OldNamecall = oldNamecall
     end
 
     function CombatEngine.Step()
+        RawCam = RawWorkspace.CurrentCamera
         if not Camera or Config.Misc.PanicMode then
             Runtime.CurrentTarget = nil
             Runtime.CurrentAimPoint = nil
             return
-        end
-        if not RawMouse and LocalPlayer then
-            pcall(function() RawMouse = LocalPlayer:GetMouse() end)
         end
 
         local center = Camera.ViewportSize * 0.5
@@ -1692,7 +1709,7 @@ do
         for plr, data in pairs(Runtime.PlayerCache) do
             local e = ensurePlayerEntry(plr)
             local char, hum, root = data.Character, data.Humanoid, data.Root
-            if not espOn or not char or not char.Parent or not root or not root.Parent then
+            if not espOn or not plr.Parent or plr.Character ~= char or not char or not char.Parent or not root or not root.Parent then
                 hideEntry(e)
             else
                 local isDead = not hum or hum.Health <= 0
@@ -1718,7 +1735,7 @@ do
                     end
 
                     local sp, onScreen = Camera:WorldToViewportPoint(predPos)
-                    if not onScreen or sp.Z <= 0 then
+                    if not onScreen or sp.Z <= 0 or sp.X < -250 or sp.X > vp.X + 250 or sp.Y < -250 or sp.Y > vp.Y + 250 then
                         hideEntry(e)
                     else
                         e._Hidden = false
@@ -1924,9 +1941,10 @@ do
             end
         end
 
-        -- Sweep any Drawing entry whose player left PlayerCache (e.g. streamed out while driving)
+        -- Sweep any Drawing entry whose player left PlayerCache or streamed out
         for plr, e in pairs(Runtime.Drawings.Players) do
-            if not espOn or not Runtime.PlayerCache[plr] then
+            local data = Runtime.PlayerCache[plr]
+            if not espOn or not plr.Parent or not data or not data.Root or not data.Root.Parent or plr.Character ~= data.Character then
                 hideEntry(e)
             end
         end
@@ -2694,15 +2712,51 @@ do
         end
     end
 
+    local function clearPlayerFly()
+        if Runtime.PlayerFlyBV then pcall(function() Runtime.PlayerFlyBV:Destroy() end); Runtime.PlayerFlyBV = nil end
+        if Runtime.PlayerFlyBG then pcall(function() Runtime.PlayerFlyBG:Destroy() end); Runtime.PlayerFlyBG = nil end
+        if Runtime.PlayerFlyRoot then
+            local char = LocalPlayer.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if hum then pcall(function() hum.PlatformStand = false end) end
+            Runtime.PlayerFlyRoot = nil
+        end
+    end
+
+    local function restoreNoclipParts()
+        for p in pairs(Runtime.NoclipParts) do
+            if p and p.Parent then p.CanCollide = true end
+        end
+        table.clear(Runtime.NoclipParts)
+    end
+
+    -- Camera follow watchdog: if the default camera was detached or flipped to Scriptable, the camera
+    -- stays parked while the character walks off. Re-attach it to the live humanoid every frame.
+    function MiscEngine.EnsureCameraFollow()
+        if Runtime.Unloaded or Config.Misc.PanicMode then return end
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not hum or hum.Health <= 0 or not Camera then return end
+        if Camera.CameraSubject ~= hum then
+            pcall(function() Camera.CameraSubject = hum end)
+        end
+        if Camera.CameraType == Enum.CameraType.Scriptable then
+            pcall(function() Camera.CameraType = Enum.CameraType.Custom end)
+        end
+    end
+
     -- Safe Anti-Ban Movement (Stepped for collision + Heartbeat for clamped physics)
     connect(RunService.Stepped, function()
         if Runtime.Unloaded or Config.Misc.PanicMode then
             clearVehicleFly()
+            clearPlayerFly()
+            restoreNoclipParts()
             return
         end
         local char = LocalPlayer.Character
         if not char then return end
-        local noclipOn = Config.Misc.Noclip and Runtime.BindStates.Noclip.Toggled
+        local flyNoclip = Config.Misc.PlayerFly and Runtime.BindStates.PlayerFly.Toggled and Config.Misc.PlayerFlyNoclip
+        local noclipOn = (Config.Misc.Noclip and Runtime.BindStates.Noclip.Toggled) or flyNoclip
         if noclipOn then
             for _, p in ipairs(char:GetChildren()) do
                 if p:IsA("BasePart") and p.CanCollide then
@@ -2711,10 +2765,7 @@ do
                 end
             end
         elseif next(Runtime.NoclipParts) ~= nil then
-            for p in pairs(Runtime.NoclipParts) do
-                if p and p.Parent then p.CanCollide = true end
-            end
-            table.clear(Runtime.NoclipParts)
+            restoreNoclipParts()
         end
 
         -- Vehicle Noclip while flying
@@ -2742,6 +2793,7 @@ do
     function MiscEngine.UpdateMovement(dt)
         if Config.Misc.PanicMode then
             clearVehicleFly()
+            clearPlayerFly()
             return
         end
         local char = LocalPlayer.Character
@@ -2749,6 +2801,7 @@ do
         local root = char and char:FindFirstChild("HumanoidRootPart")
         if not hum or not root then
             clearVehicleFly()
+            clearPlayerFly()
             return
         end
 
@@ -2799,8 +2852,58 @@ do
             clearVehicleFly()
         end
 
+        -- Player Fly (noclip flight on the local character)
+        local flyOn = Config.Misc.PlayerFly and Runtime.BindStates.PlayerFly.Toggled and hum.Health > 0
+        if flyOn then
+            if Runtime.PlayerFlyRoot ~= root or not Runtime.PlayerFlyBV or not Runtime.PlayerFlyBV.Parent then
+                clearPlayerFly()
+                Runtime.PlayerFlyRoot = root
+
+                local bv = Instance.new("BodyVelocity")
+                bv.Name = "_KCV_PFlyBV"
+                bv.MaxForce = Vector3.new(1e7, 1e7, 1e7)
+                bv.P = 12500
+                bv.Velocity = Vector3.zero
+                bv.Parent = root
+                Runtime.PlayerFlyBV = bv
+
+                local bg = Instance.new("BodyGyro")
+                bg.Name = "_KCV_PFlyBG"
+                bg.MaxTorque = Vector3.new(4e5, 4e5, 4e5)
+                bg.P = 3000
+                bg.D = 350
+                bg.CFrame = root.CFrame
+                bg.Parent = root
+                Runtime.PlayerFlyBG = bg
+            end
+
+            hum.PlatformStand = true
+            local cf = Camera and Camera.CFrame or root.CFrame
+            local move = Vector3.zero
+            if UserInputService:IsKeyDown(Enum.KeyCode.W) then move = move + cf.LookVector end
+            if UserInputService:IsKeyDown(Enum.KeyCode.S) then move = move - cf.LookVector end
+            if UserInputService:IsKeyDown(Enum.KeyCode.D) then move = move + cf.RightVector end
+            if UserInputService:IsKeyDown(Enum.KeyCode.A) then move = move - cf.RightVector end
+            if UserInputService:IsKeyDown(Enum.KeyCode.Space) or UserInputService:IsKeyDown(Enum.KeyCode.E) then
+                move = move + Vector3.yAxis
+            end
+            if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.Q) then
+                move = move - Vector3.yAxis
+            end
+
+            local vel = (move.Magnitude > 0.01) and (move.Unit * Config.Misc.PlayerFlySpeed) or Vector3.zero
+            Runtime.PlayerFlyBV.Velocity = vel
+            local flatLook = Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z)
+            if flatLook.Magnitude > 0.01 then
+                Runtime.PlayerFlyBG.CFrame = CFrame.lookAt(root.Position, root.Position + flatLook.Unit)
+            end
+            root.AssemblyAngularVelocity = Vector3.zero
+        elseif Runtime.PlayerFlyBV or Runtime.PlayerFlyBG then
+            clearPlayerFly()
+        end
+
         -- Safe Speed: gentle CFrame micro-step when moving (clamped well below anti-cheat teleport delta)
-        if Config.Misc.SafeSpeed and hum.MoveDirection.Magnitude > 0.05 then
+        if not flyOn and Config.Misc.SafeSpeed and hum.MoveDirection.Magnitude > 0.05 then
             local targetSpeed = math.clamp(Config.Misc.SafeSpeedValue, 16, 26)
             local extra = math.max(0, targetSpeed - hum.WalkSpeed)
             if extra > 0 then
@@ -2809,7 +2912,7 @@ do
         end
 
         -- Bunny Hop
-        if Config.Misc.BunnyHop and UserInputService:IsKeyDown(Enum.KeyCode.Space) then
+        if not flyOn and Config.Misc.BunnyHop and UserInputService:IsKeyDown(Enum.KeyCode.Space) then
             if hum.FloorMaterial ~= Enum.Material.Air then
                 hum:ChangeState(Enum.HumanoidStateType.Jumping)
             end
@@ -3622,6 +3725,9 @@ local BuildUI = function()
         addToggle(m2, "Vehicle Fly (Space/Ctrl)", Config.Misc, "VehicleFly", function(on) Runtime.BindStates.VehicleFly.Toggled = on end)
         addSlider(m2, "Vehicle Fly Speed", Config.Misc, "VehicleFlySpeed", 20, 250, 5)
         addToggle(m2, "Vehicle Fly Noclip", Config.Misc, "VehicleFlyNoclip")
+        addToggle(m2, "Player Fly (Space/Ctrl)", Config.Misc, "PlayerFly", function(on) Runtime.BindStates.PlayerFly.Toggled = on end)
+        addSlider(m2, "Player Fly Speed", Config.Misc, "PlayerFlySpeed", 20, 250, 5)
+        addToggle(m2, "Player Fly Noclip", Config.Misc, "PlayerFlyNoclip")
         addToggle(m2, "Safe Speed Boost", Config.Misc, "SafeSpeed")
         addSlider(m2, "Safe Speed Cap", Config.Misc, "SafeSpeedValue", 16, 26, 1)
         addToggle(m2, "Bunny Hop", Config.Misc, "BunnyHop")
@@ -3823,6 +3929,7 @@ local BuildUI = function()
         addKeybind(s2, "Panic Mode Key", Config.Keybinds.PanicMode, "Key", Config.Keybinds.PanicMode, "Mode")
         addKeybind(s2, "Noclip Key", Config.Keybinds.Noclip, "Key", Config.Keybinds.Noclip, "Mode")
         addKeybind(s2, "Vehicle Fly Key", Config.Keybinds.VehicleFly, "Key", Config.Keybinds.VehicleFly, "Mode")
+        addKeybind(s2, "Player Fly Key", Config.Keybinds.PlayerFly, "Key", Config.Keybinds.PlayerFly, "Mode")
         addButton(s2, "Unload Script", function()
             if _G.__K1NGCHEEF_RR_CLEANUP then _G.__K1NGCHEEF_RR_CLEANUP() end
         end)
@@ -3889,6 +3996,12 @@ connect(UserInputService.InputBegan, function(input, gameProcessed)
             Runtime.BindStates.VehicleFly.Toggled = not Runtime.BindStates.VehicleFly.Toggled
             Config.Misc.VehicleFly = Runtime.BindStates.VehicleFly.Toggled
         end
+    elseif matchBind(input, Config.Keybinds.PlayerFly.Key) then
+        Runtime.BindStates.PlayerFly.Holding = true
+        if Config.Keybinds.PlayerFly.Mode == "Toggle" then
+            Runtime.BindStates.PlayerFly.Toggled = not Runtime.BindStates.PlayerFly.Toggled
+            Config.Misc.PlayerFly = Runtime.BindStates.PlayerFly.Toggled
+        end
     end
 end)
 
@@ -3903,6 +4016,7 @@ connect(UserInputService.InputEnded, function(input)
     if matchBind(input, Config.Keybinds.Radar.Key) then Runtime.BindStates.Radar.Holding = false end
     if matchBind(input, Config.Keybinds.Noclip.Key) then Runtime.BindStates.Noclip.Holding = false end
     if matchBind(input, Config.Keybinds.VehicleFly.Key) then Runtime.BindStates.VehicleFly.Holding = false end
+    if matchBind(input, Config.Keybinds.PlayerFly.Key) then Runtime.BindStates.PlayerFly.Holding = false end
 end)
 
 -- Auto-load profile if present, then build UI
@@ -3923,7 +4037,7 @@ local RENDER_STEP_NAME = "k1ngcheef_rr_frame"
 pcall(function() RunService:UnbindFromRenderStep(RENDER_STEP_NAME) end)
 
 local lowResAccum = 0
-RunService:BindToRenderStep(RENDER_STEP_NAME, Enum.RenderPriority.Last.Value, function(dt)
+RunService:BindToRenderStep(RENDER_STEP_NAME, Enum.RenderPriority.Camera.Value + 1, function(dt)
     if Runtime.Unloaded then return end
     Camera = Workspace.CurrentCamera
     if not Camera then return end
@@ -3942,7 +4056,12 @@ RunService:BindToRenderStep(RENDER_STEP_NAME, Enum.RenderPriority.Last.Value, fu
         Runtime.BindStates.VehicleFly.Toggled = Runtime.BindStates.VehicleFly.Holding
         Config.Misc.VehicleFly = Runtime.BindStates.VehicleFly.Holding
     end
+    if Config.Keybinds.PlayerFly.Mode == "Hold" then
+        Runtime.BindStates.PlayerFly.Toggled = Runtime.BindStates.PlayerFly.Holding
+        Config.Misc.PlayerFly = Runtime.BindStates.PlayerFly.Holding
+    end
 
+    pcall(MiscEngine.EnsureCameraFollow)
     pcall(CombatEngine.Step)
     pcall(MiscEngine.UpdateMovement, dt)
     pcall(MiscEngine.UpdateHUD)
@@ -3989,11 +4108,20 @@ _G.__K1NGCHEEF_RR_CLEANUP = function()
     if Runtime.Unloaded then return end
     Runtime.Unloaded = true
     pcall(function() RunService:UnbindFromRenderStep(RENDER_STEP_NAME) end)
+    if Runtime.OldNamecall and Env.HookMeta then
+        pcall(Env.HookMeta, game, "__namecall", Runtime.OldNamecall)
+        Runtime.OldNamecall = nil
+    end
     for _, conn in ipairs(Runtime.Connections) do pcall(function() conn:Disconnect() end) end
     table.clear(Runtime.Connections)
 
     if Runtime.VehicleFlyBV then pcall(function() Runtime.VehicleFlyBV:Destroy() end); Runtime.VehicleFlyBV = nil end
     if Runtime.VehicleFlyBG then pcall(function() Runtime.VehicleFlyBG:Destroy() end); Runtime.VehicleFlyBG = nil end
+    if Runtime.PlayerFlyBV then pcall(function() Runtime.PlayerFlyBV:Destroy() end); Runtime.PlayerFlyBV = nil end
+    if Runtime.PlayerFlyBG then pcall(function() Runtime.PlayerFlyBG:Destroy() end); Runtime.PlayerFlyBG = nil end
+    local lChar = LocalPlayer.Character
+    local lHum = lChar and lChar:FindFirstChildOfClass("Humanoid")
+    if lHum then pcall(function() lHum.PlatformStand = false end) end
     for p in pairs(Runtime.VehicleNoclipParts) do
         if p and p.Parent then p.CanCollide = true end
     end
