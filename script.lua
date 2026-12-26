@@ -522,6 +522,8 @@ local Runtime = {
     CurrentTarget = nil,      -- { Player, Part, Pos, ScreenDist }
     CurrentAimPoint = nil,
     AimActive = false,
+    FireUntil = 0,            -- short window after left-click so delayed shot handlers still get silent aim
+    TriggerFireUntil = 0,     -- set around triggerbot's synthetic click
     LastTriggerShot = 0,
     TriggerPendingSince = 0,
     Kills = 0,
@@ -1597,11 +1599,38 @@ do
         local oldNamecall
         local inHook = false
 
-        local function silentActive()
+        -- Silent aim only touches game calls while the player is actually shooting. Spoofing
+        -- Camera ray builders / Mouse.Hit on the aim-key hold alone made the game's camera
+        -- controller read the target position as its own camera ray and lock in place.
+        local function aimEngaged()
             if Runtime.Unloaded or inHook or Config.Misc.PanicMode then return false end
             if not Config.Aimbot.Enabled or Config.Aimbot.Mode ~= "SilentAim" then return false end
-            if not Runtime.CurrentAimPoint or not Runtime.AimActive then return false end
+            if not Runtime.CurrentAimPoint then return false end
+            if Config.Aimbot.BindMode == "Toggle" then
+                return Runtime.BindStates.Aimbot.Toggled == true
+            end
             return true
+        end
+
+        local function mouse1Held()
+            return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+        end
+
+        local function firingNow()
+            local now = os.clock()
+            if now <= (Runtime.FireUntil or 0) or now <= (Runtime.TriggerFireUntil or 0) then
+                return true
+            end
+            -- Input handlers can run after a weapon handler on the same click. Ask the engine
+            -- directly while aiming; the cached FireUntil then covers the rest of the burst.
+            inHook = true
+            local ok, pressed = pcall(mouse1Held)
+            inHook = false
+            if ok and pressed then
+                Runtime.FireUntil = now + 0.12
+                return true
+            end
+            return false
         end
 
         local function callOldNamecall(self, args)
@@ -1639,16 +1668,32 @@ do
         local rawMeta = Env.GetRawMeta and Env.GetRawMeta(game)
         Runtime.NamecallTarget = rawMeta and rawMeta.__namecall or nil
         oldNamecall = Env.HookMeta(game, "__namecall", Env.NewCClosure(function(self, ...)
-            -- Executor-side calls (including the aim-state checks below) must bypass before any state read,
-            -- otherwise isAimbotActive -> UserInputService:IsMouseButtonPressed re-enters this hook forever.
+            -- Executor-side calls must bypass before any state read.
             if Env.CheckCaller() then
                 return oldNamecall(self, ...)
             end
-            if not silentActive() then
+            -- Every instance method in the game passes through here. Only Workspace and the current
+            -- Camera are candidates for silent aim, so reject everything else before state checks.
+            if self ~= RawWorkspace and not (RawCam and self == RawCam) then
+                return oldNamecall(self, ...)
+            end
+            if not aimEngaged() then
                 return oldNamecall(self, ...)
             end
 
             local method = Env.GetNamecall()
+            local relevant
+            if self == RawWorkspace then
+                relevant = method == "Raycast" or method == "Blockcast" or method == "Spherecast"
+                    or method == "FindPartOnRayWithIgnoreList" or method == "FindPartOnRay" or method == "FindPartOnRayWithWhitelist"
+                    or method == "GetPartBoundsInRadius" or method == "GetPartsInRadius"
+            else
+                relevant = method == "ScreenPointToRay" or method == "ViewportPointToRay"
+            end
+            if not relevant or not firingNow() then
+                return oldNamecall(self, ...)
+            end
+
             if self == RawWorkspace then
                 if method == "Raycast" or method == "Blockcast" or method == "Spherecast" then
                     local args = table.pack(...)
@@ -1689,7 +1734,7 @@ do
         Runtime.OldNamecall = oldNamecall
 
         -- Mouse.Hit / Target / UnitRay path: games that read the mouse point or target directly instead of
-        -- building their own ray still get the aim point while the silent aim bind is held.
+        -- building their own ray still get the aim point while a shot is being fired.
         local mouseOk, mouse = pcall(function() return LocalPlayer:GetMouse() end)
         if mouseOk and mouse then
             local oldIndex
@@ -1701,7 +1746,7 @@ do
                         if Env.CheckCaller and Env.CheckCaller() then
                             return oldIndex(self, key)
                         end
-                        if silentActive() then
+                        if aimEngaged() and firingNow() then
                             local aimPos = Runtime.CurrentAimPoint
                             if key == "Hit" then
                                 return CFrame.new(aimPos)
@@ -1733,6 +1778,10 @@ do
         end
 
         local center = Camera.ViewportSize * 0.5
+        local nowClock = os.clock()
+        if UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+            Runtime.FireUntil = math.max(Runtime.FireUntil or 0, nowClock + 0.12)
+        end
         local aimActive = isAimbotActive()
         Runtime.AimActive = aimActive
 
@@ -1776,6 +1825,8 @@ do
                 if (now - Runtime.TriggerPendingSince) >= delayS and (now - Runtime.LastTriggerShot) >= cdS then
                     Runtime.LastTriggerShot = now
                     Runtime.TriggerPendingSince = 0
+                    Runtime.TriggerFireUntil = now + 0.2
+                    Runtime.FireUntil = math.max(Runtime.FireUntil or 0, now + 0.2)
                     pcall(Env.Mouse1Click)
                 end
             else
@@ -4212,6 +4263,10 @@ connect(UserInputService.InputBegan, function(input, gameProcessed)
         return
     end
 
+    if input.UserInputType == Enum.UserInputType.MouseButton1 and not gameProcessed then
+        Runtime.FireUntil = math.max(Runtime.FireUntil or 0, os.clock() + 0.12)
+    end
+
     if matchBind(input, Config.Aimbot.Key) or matchBind(input, Config.Keybinds.Aimbot.Key) then
         Runtime.BindStates.Aimbot.Holding = true
         if Config.Aimbot.BindMode == "Toggle" or Config.Keybinds.Aimbot.Mode == "Toggle" then
@@ -4268,6 +4323,9 @@ connect(UserInputService.InputBegan, function(input, gameProcessed)
 end)
 
 connect(UserInputService.InputEnded, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        Runtime.FireUntil = math.max(Runtime.FireUntil or 0, os.clock() + 0.06)
+    end
     if matchBind(input, Config.Aimbot.Key) or matchBind(input, Config.Keybinds.Aimbot.Key) then
         Runtime.BindStates.Aimbot.Holding = false
     end
