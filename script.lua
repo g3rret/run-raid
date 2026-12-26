@@ -649,7 +649,7 @@ end
 
 -- Executor drawing objects are a scarce retained resource. Past the cap Drawing.new fails, so every
 -- consumer must treat nil as "skip this element" rather than indexing it and killing the whole engine.
-local MAX_DRAWINGS = 420
+local MAX_DRAWINGS = 4096
 
 local function newDrawing(kind, props)
     if not Env.HasDrawing then return nil end
@@ -899,13 +899,21 @@ do
         if GameState.IsFriend(plr) and Config.Friends.RoleOverride == "Ally" then
             return true
         end
-        -- Only a real shared team/faction counts. Comparing role buckets (Citizens vs Citizens)
-        -- marked every civilian on the server as a teammate and filtered them out of the ESP.
+        -- Only a real shared Team object counts. Reading loose "Side"/"Faction" attributes
+        -- matched every player with the same role string and filtered whole lobbies out.
         local lt, pt = LocalPlayer.Team, plr.Team
-        if lt and pt then return lt == pt end
-        local lf = readAttrOrVal(LocalPlayer, { "Team", "Faction", "Side" }) or readAttrOrVal(LocalPlayer.Character, { "Team", "Faction", "Side" })
-        local pf = readAttrOrVal(plr, { "Team", "Faction", "Side" }) or readAttrOrVal(plr.Character, { "Team", "Faction", "Side" })
-        return lf ~= nil and pf ~= nil and lf == pf
+        return lt ~= nil and pt ~= nil and lt == pt
+    end
+
+    -- Downed/knocked players can sit at Health 0 without ever entering the Dead state.
+    -- Only HumanoidStateType.Dead means the character is actually gone.
+    function GameState.IsDead(hum)
+        if not hum then return true end
+        local ok, hp = pcall(function() return hum.Health end)
+        if ok and hp and hp > 0 then return false end
+        local okState, state = pcall(function() return hum:GetState() end)
+        if okState then return state == Enum.HumanoidStateType.Dead end
+        return true
     end
 
     function GameState.GetClanTag(plr, char)
@@ -1090,8 +1098,22 @@ end
 -- ============================================================================
 local CacheEngine = {}
 do
+    local function disconnectData(data)
+        if not data or not data.Conns then return end
+        for _, c in ipairs(data.Conns) do pcall(function() c:Disconnect() end) end
+        data.Conns = {}
+    end
+
+    local function detachPlayerData(plr)
+        local data = Runtime.PlayerCache[plr]
+        if data then
+            disconnectData(data)
+            Runtime.PlayerCache[plr] = nil
+        end
+    end
+
     function CacheEngine.ClearPlayerVisuals(plr)
-        Runtime.PlayerCache[plr] = nil
+        detachPlayerData(plr)
         local entry = Runtime.Drawings.Players[plr]
         if entry then
             for k, v in pairs(entry) do
@@ -1117,7 +1139,7 @@ do
     end
 
     local BONE_NAMES = {
-        "Head", "UpperTorso", "LowerTorso", "Torso",
+        "Head", "HumanoidRootPart", "UpperTorso", "LowerTorso", "Torso",
         "LeftUpperArm", "LeftLowerArm", "RightUpperArm", "RightLowerArm",
         "LeftUpperLeg", "LeftLowerLeg", "RightUpperLeg", "RightLowerLeg",
         "Left Arm", "Right Arm", "Left Leg", "Right Leg", "LeftFoot", "RightFoot",
@@ -1127,9 +1149,24 @@ do
         local b = {}
         for _, n in ipairs(BONE_NAMES) do
             local p = char:FindFirstChild(n)
+            if (not p or not p:IsA("BasePart")) then
+                local ok, deep = pcall(function() return char:FindFirstChild(n, true) end)
+                if ok then p = deep end
+            end
             if p and p:IsA("BasePart") then b[n] = p end
         end
         return b
+    end
+
+    local function resolveRoot(char, hum)
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if root and root:IsA("BasePart") then return root end
+        if hum then
+            local ok, r = pcall(function() return hum.RootPart end)
+            if ok and r and r.Parent then return r end
+        end
+        if char.PrimaryPart and char.PrimaryPart:IsA("BasePart") then return char.PrimaryPart end
+        return char:FindFirstChildWhichIsA("BasePart") or char:FindFirstChildWhichIsA("BasePart", true)
     end
 
     function CacheEngine.HidePlayerVisuals(plr)
@@ -1148,53 +1185,40 @@ do
         end
     end
 
-    local cacheCharacter
-
-    function CacheEngine.RefreshPlayerStates()
-        for _, plr in ipairs(Players:GetPlayers()) do
-            if plr ~= LocalPlayer then
-                local liveChar = plr.Character
-                local data = Runtime.PlayerCache[plr]
-                if liveChar and liveChar.Parent and not data then
-                    task.spawn(cacheCharacter, plr, liveChar)
-                elseif liveChar and liveChar.Parent and data and data.Character ~= liveChar then
-                    task.spawn(cacheCharacter, plr, liveChar)
-                end
-            end
+    -- Builds one cache record for the live character. Runs synchronously: no WaitForChild
+    -- yield means a player can never be skipped just because a thread was suspended.
+    local function syncPlayer(plr)
+        if plr == LocalPlayer then return end
+        local char = plr.Character
+        if not char or not char.Parent then
+            local data = Runtime.PlayerCache[plr]
+            if data and data.Character ~= char then detachPlayerData(plr) end
+            return
         end
-        for plr, data in pairs(Runtime.PlayerCache) do
-            local char, hum = data.Character, data.Humanoid
-            if not plr.Parent then
-                Runtime.PlayerCache[plr] = nil
-            elseif char and char.Parent then
-                data.Role = GameState.GetPlayerRole(plr, char)
-                data.IsMate = GameState.IsTeammate(plr)
-                data.Clan = GameState.GetClanTag(plr, char)
-                if not data.Flags or (os.clock() - (data.FlagsAt or 0)) >= 0.2 then
-                    data.Flags = GameState.GetPlayerFlags(plr, char, hum)
-                    data.FlagsAt = os.clock()
-                end
-                if not data.Head or not data.Head.Parent then data.Head = char:FindFirstChild("Head") end
-                if not data.Root or not data.Root.Parent then data.Root = char:FindFirstChild("HumanoidRootPart") end
-                if not data.Humanoid or not data.Humanoid.Parent then data.Humanoid = char:FindFirstChildOfClass("Humanoid") end
-                data.Bones = collectBones(char)
-            end
+
+        local data = Runtime.PlayerCache[plr]
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if not hum then
+            local ok, deep = pcall(function() return char:FindFirstChildWhichIsA("Humanoid", true) end)
+            if ok then hum = deep end
         end
-    end
+        local root = resolveRoot(char, hum)
 
-    cacheCharacter = function(plr, char)
-        if plr == LocalPlayer or not char then return end
-        local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 4)
-        local root = char:FindFirstChild("HumanoidRootPart") or char:WaitForChild("HumanoidRootPart", 4)
-        if not hum or not root then return end
-        local existing = Runtime.PlayerCache[plr]
-        if existing and existing.Character == char then return end
+        if data and data.Character == char then
+            if hum then data.Humanoid = hum end
+            if root then data.Root = root end
+            if not data.Head or not data.Head.Parent then data.Head = char:FindFirstChild("Head") or root end
+            return data
+        end
 
-        local data = {
+        if not hum or not root or not root.Parent then return nil end
+
+        if data then detachPlayerData(plr) end
+        data = {
             Character = char,
             Humanoid = hum,
             Root = root,
-            Head = char:FindFirstChild("Head"),
+            Head = char:FindFirstChild("Head") or root,
             Bones = collectBones(char),
             LastHP = hum.Health,
             DiedHandled = false,
@@ -1202,10 +1226,21 @@ do
             IsMate = GameState.IsTeammate(plr),
             Clan = GameState.GetClanTag(plr, char),
             Flags = GameState.GetPlayerFlags(plr, char, hum),
+            FlagsAt = os.clock(),
+            Conns = {},
         }
         Runtime.PlayerCache[plr] = data
 
-        connect(char.ChildAdded, function(child)
+        local function own(signal, fn)
+            local ok, conn = pcall(function() return signal:Connect(fn) end)
+            if ok and conn then
+                data.Conns[#data.Conns + 1] = conn
+                return conn
+            end
+            return nil
+        end
+
+        own(char.ChildAdded, function(child)
             if child:IsA("BasePart") then
                 data.Bones[child.Name] = child
                 if child.Name == "Head" then data.Head = child end
@@ -1218,11 +1253,11 @@ do
         end)
 
         -- Watch shots only on player characters (avoids Workspace.DescendantAdded storm)
-        connect(char.DescendantAdded, function(inst)
+        own(char.DescendantAdded, function(inst)
             if Config.World.RecentShots and inst:IsA("Sound") then
                 local nl = string.lower(inst.Name)
                 if string.find(nl, "fire", 1, true) or string.find(nl, "shoot", 1, true) or string.find(nl, "shot", 1, true) then
-                    local pPart = inst.Parent and inst.Parent:IsA("BasePart") and inst.Parent or data.Head or root
+                    local pPart = inst.Parent and inst.Parent:IsA("BasePart") and inst.Parent or data.Head or data.Root
                     if pPart then
                         local origin = pPart.Position
                         table.insert(Runtime.RecentShots, 1, {
@@ -1238,7 +1273,7 @@ do
             end
         end)
 
-        connect(hum.HealthChanged, function(hp)
+        own(hum.HealthChanged, function(hp)
             local prev = data.LastHP or hp
             if hp < prev and (prev - hp) >= 1 and Runtime.CurrentTarget and Runtime.CurrentTarget.Player == plr then
                 if Config.Misc.HitMarker then
@@ -1248,7 +1283,7 @@ do
             data.LastHP = hp
         end)
 
-        connect(hum.Died, function()
+        own(hum.Died, function()
             if data.DiedHandled then return end
             data.DiedHandled = true
             local killerTag = hum:FindFirstChild("creator") or hum:FindFirstChild("Killer")
@@ -1270,6 +1305,38 @@ do
                 end
             end
         end)
+
+        return data
+    end
+
+    function CacheEngine.SyncPlayers()
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer then pcall(syncPlayer, plr) end
+        end
+    end
+
+    function CacheEngine.RefreshPlayerStates()
+        CacheEngine.SyncPlayers()
+        for plr, data in pairs(Runtime.PlayerCache) do
+            local char, hum = data.Character, data.Humanoid
+            if not plr.Parent or not char or not char.Parent then
+                detachPlayerData(plr)
+            else
+                local liveHum = char:FindFirstChildOfClass("Humanoid") or hum
+                local liveRoot = resolveRoot(char, liveHum)
+                if liveHum then data.Humanoid = liveHum; hum = liveHum end
+                if liveRoot then data.Root = liveRoot end
+                data.Role = GameState.GetPlayerRole(plr, char)
+                data.IsMate = GameState.IsTeammate(plr)
+                data.Clan = GameState.GetClanTag(plr, char)
+                if not data.Flags or (os.clock() - (data.FlagsAt or 0)) >= 0.2 then
+                    data.Flags = GameState.GetPlayerFlags(plr, char, hum)
+                    data.FlagsAt = os.clock()
+                end
+                if not data.Head or not data.Head.Parent then data.Head = char:FindFirstChild("Head") or data.Root end
+                data.Bones = collectBones(char)
+            end
+        end
     end
 
     local function setupPlayer(plr)
@@ -1280,12 +1347,12 @@ do
                 notify("Room Players", L("Uncollected") .. (plr.DisplayName or plr.Name), 3)
             end
         end
-        if plr.Character then
-            task.spawn(cacheCharacter, plr, plr.Character)
-        end
-        connect(plr.CharacterAdded, function(c) task.spawn(cacheCharacter, plr, c) end)
+        pcall(syncPlayer, plr)
+        connect(plr.CharacterAdded, function()
+            task.defer(function() if not Runtime.Unloaded then pcall(syncPlayer, plr) end end)
+        end)
         connect(plr.CharacterRemoving, function()
-            Runtime.PlayerCache[plr] = nil
+            detachPlayerData(plr)
             CacheEngine.HidePlayerVisuals(plr)
         end)
         if Runtime.RebuildRoomFn then task.defer(Runtime.RebuildRoomFn) end
@@ -1295,6 +1362,7 @@ do
         Runtime.SeenRoomPlayers[plr.Name] = true
         setupPlayer(plr)
     end
+    CacheEngine.SyncPlayers()
     connect(Players.PlayerAdded, setupPlayer)
     connect(Players.PlayerRemoving, function(plr)
         CacheEngine.ClearPlayerVisuals(plr)
@@ -1453,7 +1521,7 @@ do
 
     local function passesFilters(plr, data, cfg)
         local hum = data.Humanoid
-        if cfg.IgnoreDead and (not hum or hum.Health <= 0) then return false end
+        if cfg.IgnoreDead and GameState.IsDead(hum) then return false end
         if cfg.IgnoreTeammates and data.IsMate then return false end
         if cfg.IgnoreFriends and GameState.IsFriend(plr) then return false end
         local flags = data.Flags
@@ -1823,7 +1891,7 @@ do
                 if e then hideEntry(e) end
             else
                 if not e then e = ensurePlayerEntry(plr) end
-                local isDead = not hum or hum.Health <= 0
+                local isDead = GameState.IsDead(hum)
                 local isMate = data.IsMate == true
                 local role = data.Role or "Others"
                 if GameState.IsFriend(plr) then role = "Friends" end
@@ -2104,7 +2172,7 @@ do
             local role = GameState.GetPlayerRole(plr, char)
             if GameState.IsFriend(plr) then role = "Friends" end
             local catCfg = Config.ESP.Categories[role] or Config.ESP.Categories.Others
-            local want = espOn and (Config.ESP.Chams or catCfg.Chams) and char and char.Parent and hum and hum.Health > 0
+            local want = espOn and (Config.ESP.Chams or catCfg.Chams) and char and char.Parent and hum and not GameState.IsDead(hum)
                 and not (Config.ESP.IgnoreTeammates and GameState.IsTeammate(plr))
                 and catCfg.Enabled
 
@@ -2377,7 +2445,7 @@ do
             for plr, data in pairs(Runtime.PlayerCache) do
                 if arrowIdx >= 16 then break end
                 local hum, root = data.Humanoid, data.Root
-                if hum and hum.Health > 0 and root and root.Parent and (Config.World.IncludeAlliesArrows or not GameState.IsTeammate(plr)) then
+                if hum and not GameState.IsDead(hum) and root and root.Parent and (Config.World.IncludeAlliesArrows or not GameState.IsTeammate(plr)) then
                     local sp, onScreen = Camera:WorldToViewportPoint(root.Position)
                     if not onScreen or sp.Z <= 0 or sp.X < 0 or sp.X > vp.X or sp.Y < 0 or sp.Y > vp.Y then
                         arrowIdx = arrowIdx + 1
@@ -2680,7 +2748,7 @@ do
         if Config.Radar.Filters.Players then
             for plr, data in pairs(Runtime.PlayerCache) do
                 if data.Root and data.Root.Parent then
-                    local dead = not data.Humanoid or data.Humanoid.Health <= 0
+                    local dead = GameState.IsDead(data.Humanoid)
                     local col = dead and Config.Radar.Colors.Dead or (data.IsMate and Config.Radar.Colors.Ally or Config.Radar.Colors.Enemy)
                     plotContact(data.Root.Position, col, nil, false)
                 end
