@@ -44,6 +44,8 @@ local Env = {
     CloneRef = cloneRef,
     HookMeta = typeof(hookmetamethod) == "function" and hookmetamethod or nil,
     HookFunc = typeof(hookfunction) == "function" and hookfunction or nil,
+    RestoreFunc = typeof(restorefunction) == "function" and restorefunction or nil,
+    GetRawMeta = typeof(getrawmetatable) == "function" and getrawmetatable or nil,
     GetNamecall = typeof(getnamecallmethod) == "function" and getnamecallmethod or nil,
     CheckCaller = typeof(checkcaller) == "function" and checkcaller or nil,
     NewCClosure = typeof(newcclosure) == "function" and newcclosure or function(f) return f end,
@@ -552,6 +554,8 @@ local Runtime = {
     PlayerFlyRoot = nil,
     OldNamecall = nil,
     OldIndex = nil,
+    NamecallTarget = nil,     -- metamethod function we hooked, for restorefunction on unload
+    IndexTarget = nil,
     DrawingCount = 0,
 
     Drawings = {
@@ -1564,6 +1568,8 @@ do
             return toTarget.Unit * math.max(dir.Magnitude, dist + 8)
         end
 
+        local rawMeta = Env.GetRawMeta and Env.GetRawMeta(game)
+        Runtime.NamecallTarget = rawMeta and rawMeta.__namecall or nil
         oldNamecall = Env.HookMeta(game, "__namecall", Env.NewCClosure(function(self, ...)
             -- Executor-side calls (including the aim-state checks below) must bypass before any state read,
             -- otherwise isAimbotActive -> UserInputService:IsMouseButtonPressed re-enters this hook forever.
@@ -1619,6 +1625,8 @@ do
         local mouseOk, mouse = pcall(function() return LocalPlayer:GetMouse() end)
         if mouseOk and mouse then
             local oldIndex
+            local rawMeta = Env.GetRawMeta and Env.GetRawMeta(game)
+            Runtime.IndexTarget = rawMeta and rawMeta.__index or nil
             local ok = pcall(function()
                 oldIndex = Env.HookMeta(game, "__index", Env.NewCClosure(function(self, key)
                     if self == mouse and (key == "Hit" or key == "Target" or key == "UnitRay") then
@@ -4294,14 +4302,18 @@ _G.__K1NGCHEEF_RR_CLEANUP = function()
     if Runtime.Unloaded then return end
     Runtime.Unloaded = true
     pcall(function() RunService:UnbindFromRenderStep(RENDER_STEP_NAME) end)
-    if Runtime.OldNamecall and Env.HookMeta then
-        pcall(Env.HookMeta, game, "__namecall", Runtime.OldNamecall)
-        Runtime.OldNamecall = nil
+    -- Do not "restore" by calling hookmetamethod(game, method, old) again: re-hooking the
+    -- game metamethods on Potassium crashed the client on unload. Revert through the
+    -- executor's restorefunction on the function that was hooked. If that is unavailable,
+    -- leave the hooks installed as pass-throughs: Runtime.Unloaded makes both short-circuit.
+    if Env.RestoreFunc then
+        if Runtime.NamecallTarget then pcall(Env.RestoreFunc, Runtime.NamecallTarget) end
+        if Runtime.IndexTarget then pcall(Env.RestoreFunc, Runtime.IndexTarget) end
     end
-    if Runtime.OldIndex and Env.HookMeta then
-        pcall(Env.HookMeta, game, "__index", Runtime.OldIndex)
-        Runtime.OldIndex = nil
-    end
+    Runtime.NamecallTarget = nil
+    Runtime.IndexTarget = nil
+    Runtime.OldNamecall = nil
+    Runtime.OldIndex = nil
     for _, conn in ipairs(Runtime.Connections) do pcall(function() conn:Disconnect() end) end
     table.clear(Runtime.Connections)
 
