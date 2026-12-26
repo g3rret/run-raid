@@ -516,11 +516,16 @@ local Runtime = {
     FpsClock = os.clock(),
     LastAutoSave = os.clock(),
     LastSlowTick = 0,
-    LastPlayerScan = 0,
+    LastFlagTick = 0,
+    LastWorldTick = 0,
+    LastRadarTick = 0,
+    LastHudTick = 0,
+    LastInteractTick = 0,
 
-    PlayerCache = {},         -- [Player] = { Character, Humanoid, Root, Head, LastHP, Role, Clan, Threat, SeenInRoom }
+    PlayerCache = {},         -- [Player] = { Character, Humanoid, Root, Head, Bones, LastHP, Role, IsMate, Clan, Flags }
     SeenRoomPlayers = {},     -- [UserId/Name] = true
-    WorldCache = {},          -- [Instance] = { Category, Part, Name, Value, Rarity, WeaponCat, CreatedAt, Thrower }
+    WorldCache = {},          -- [Instance] = { Category, Part, Name, Value, Empty, Rarity, WeaponCat, CreatedAt, Thrower }
+    WorldCount = 0,
     RecentShots = {},         -- { Origin, EndPos, Color, CreatedAt }
     KillFeedEntries = {},     -- { Text, Color, CreatedAt }
     Highlights = {},          -- [Player] = Highlight or { Folder }
@@ -541,7 +546,7 @@ local Runtime = {
         LootSummaryText = nil,
         GrenadeWarnText = nil,
         Players = {},         -- [Player] = table of Drawing objects
-        World = {},           -- [Instance] = { Label, Bg }
+        WorldPool = {},       -- Fixed pool of max 36 Text drawings
         ShotRays = {},
         KillFeed = {},
         Arrows = {},
@@ -1005,7 +1010,7 @@ do
             cat = "Points of Interest"
         elseif inst:IsA("Tool") or wCat or string.find(nl, "loot") or string.find(nl, "jewel") or string.find(nl, "gold") or string.find(nl, "diamond") or string.find(nl, "gem") or string.find(nl, "item") then
             cat = "Ground Loot"
-        elseif inst:FindFirstChildWhichIsA("ProximityPrompt", true) then
+        elseif inst:FindFirstChildOfClass("ProximityPrompt") then
             cat = "Containers"
         end
 
@@ -1019,6 +1024,7 @@ do
             Part = part,
             Name = inst.Name,
             Value = GameState.GetWorldValue(inst),
+            Empty = GameState.IsEmptyWorld(inst),
             Rarity = GameState.GetRarity(inst),
             WeaponCat = wCat,
             CreatedAt = os.clock(),
@@ -1057,6 +1063,35 @@ do
         end
     end
 
+    local BONE_NAMES = {
+        "Head", "UpperTorso", "LowerTorso", "Torso",
+        "LeftUpperArm", "LeftLowerArm", "RightUpperArm", "RightLowerArm",
+        "LeftUpperLeg", "LeftLowerLeg", "RightUpperLeg", "RightLowerLeg",
+        "Left Arm", "Right Arm", "Left Leg", "Right Leg", "LeftFoot", "RightFoot",
+    }
+
+    local function collectBones(char)
+        local b = {}
+        for _, n in ipairs(BONE_NAMES) do
+            local p = char:FindFirstChild(n)
+            if p and p:IsA("BasePart") then b[n] = p end
+        end
+        return b
+    end
+
+    function CacheEngine.RefreshPlayerStates()
+        for plr, data in pairs(Runtime.PlayerCache) do
+            local char, hum = data.Character, data.Humanoid
+            if char and char.Parent then
+                data.Role = GameState.GetPlayerRole(plr, char)
+                data.IsMate = GameState.IsTeammate(plr)
+                data.Clan = GameState.GetClanTag(plr, char)
+                data.Flags = GameState.GetPlayerFlags(plr, char, hum)
+                if not data.Head then data.Head = char:FindFirstChild("Head") end
+            end
+        end
+    end
+
     local function cacheCharacter(plr, char)
         if plr == LocalPlayer or not char then return end
         local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 4)
@@ -1068,10 +1103,45 @@ do
             Humanoid = hum,
             Root = root,
             Head = char:FindFirstChild("Head"),
+            Bones = collectBones(char),
             LastHP = hum.Health,
             DiedHandled = false,
+            Role = GameState.GetPlayerRole(plr, char),
+            IsMate = GameState.IsTeammate(plr),
+            Clan = GameState.GetClanTag(plr, char),
+            Flags = GameState.GetPlayerFlags(plr, char, hum),
         }
         Runtime.PlayerCache[plr] = data
+
+        connect(char.ChildAdded, function(child)
+            if child:IsA("BasePart") then
+                data.Bones[child.Name] = child
+                if child.Name == "Head" then data.Head = child end
+            elseif child:IsA("Tool") then
+                data.Flags = GameState.GetPlayerFlags(plr, char, hum)
+            end
+        end)
+
+        -- Watch shots only on player characters (avoids Workspace.DescendantAdded storm)
+        connect(char.DescendantAdded, function(inst)
+            if Config.World.RecentShots and inst:IsA("Sound") then
+                local nl = string.lower(inst.Name)
+                if string.find(nl, "fire", 1, true) or string.find(nl, "shoot", 1, true) or string.find(nl, "shot", 1, true) then
+                    local pPart = inst.Parent and inst.Parent:IsA("BasePart") and inst.Parent or data.Head or root
+                    if pPart then
+                        local origin = pPart.Position
+                        table.insert(Runtime.RecentShots, 1, {
+                            Origin = origin,
+                            EndPos = origin + pPart.CFrame.LookVector * Config.World.RayLength,
+                            Color = Config.World.ShotColor,
+                            CreatedAt = os.clock(),
+                            IsAlly = data.IsMate,
+                        })
+                        if #Runtime.RecentShots > 20 then table.remove(Runtime.RecentShots) end
+                    end
+                end
+            end
+        end)
 
         connect(hum.HealthChanged, function(hp)
             local prev = data.LastHP or hp
@@ -1133,36 +1203,28 @@ do
         if Runtime.RebuildRoomFn then task.defer(Runtime.RebuildRoomFn) end
     end)
 
-    -- Event-driven World Discovery (no per-frame GetDescendants)
+    -- Bounded Event-driven World Discovery (no Workspace.DescendantAdded storm)
+    local MAX_WORLD_CACHE = 250
     local function tryRegisterWorld(inst)
         if Runtime.Unloaded or not inst or not inst.Parent then return end
-        if Runtime.WorldCache[inst] then return end
-
-        -- Detect bullet/shot visual rays or gunfire sounds for Recent Shots
-        if Config.World.RecentShots then
-            if inst:IsA("Sound") and (string.find(string.lower(inst.Name), "fire") or string.find(string.lower(inst.Name), "shoot") or string.find(string.lower(inst.Name), "shot")) then
-                local parentPart = inst.Parent and inst.Parent:IsA("BasePart") and inst.Parent
-                if parentPart then
-                    local plr = Players:GetPlayerFromCharacter(parentPart:FindFirstAncestorOfClass("Model"))
-                    if plr ~= LocalPlayer then
-                        local origin = parentPart.Position
-                        local dir = parentPart.CFrame.LookVector * Config.World.RayLength
-                        table.insert(Runtime.RecentShots, 1, {
-                            Origin = origin,
-                            EndPos = origin + dir,
-                            Color = Config.World.ShotColor,
-                            CreatedAt = os.clock(),
-                            IsAlly = plr and GameState.IsTeammate(plr) or false,
-                        })
-                        if #Runtime.RecentShots > 25 then table.remove(Runtime.RecentShots) end
-                    end
-                end
-            end
-        end
-
+        if Runtime.WorldCache[inst] or Runtime.WorldCount >= MAX_WORLD_CACHE then return end
         local info = GameState.ClassifyWorldObject(inst)
         if info then
             Runtime.WorldCache[inst] = info
+            Runtime.WorldCount = Runtime.WorldCount + 1
+        end
+    end
+
+    local function watchFolder(folder)
+        if not folder or not (folder:IsA("Folder") or folder:IsA("Model")) then return end
+        local nl = string.lower(folder.Name)
+        if string.find(nl, "loot", 1, true) or string.find(nl, "drop", 1, true) or string.find(nl, "cash", 1, true)
+            or string.find(nl, "safe", 1, true) or string.find(nl, "veh", 1, true) or string.find(nl, "item", 1, true)
+            or string.find(nl, "pickup", 1, true) or string.find(nl, "world", 1, true) or string.find(nl, "map", 1, true)
+            or string.find(nl, "rob", 1, true) or string.find(nl, "interact", 1, true) then
+            connect(folder.ChildAdded, function(c)
+                task.defer(tryRegisterWorld, c)
+            end)
         end
     end
 
@@ -1170,38 +1232,31 @@ do
     task.spawn(function()
         local children = Workspace:GetChildren()
         for i, child in ipairs(children) do
-            if Runtime.Unloaded then break end
+            if Runtime.Unloaded or Runtime.WorldCount >= MAX_WORLD_CACHE then break end
             tryRegisterWorld(child)
-            if child:IsA("Folder") or child:IsA("Model") then
+            watchFolder(child)
+            if child:IsA("Folder") then
                 local sub = child:GetChildren()
                 for j, s in ipairs(sub) do
+                    if Runtime.WorldCount >= MAX_WORLD_CACHE then break end
                     tryRegisterWorld(s)
-                    if j % 60 == 0 then task.wait() end
+                    if j % 50 == 0 then task.wait() end
                 end
             end
-            if i % 40 == 0 then task.wait() end
+            if i % 30 == 0 then task.wait() end
         end
     end)
 
     connect(Workspace.ChildAdded, function(inst)
-        task.defer(tryRegisterWorld, inst)
-    end)
-    connect(Workspace.DescendantAdded, function(inst)
-        if inst:IsA("Model") or inst:IsA("Tool") or inst:IsA("ProximityPrompt") or inst:IsA("Sound") then
-            task.defer(function()
-                tryRegisterWorld(inst:IsA("ProximityPrompt") and inst.Parent or inst)
-            end)
-        end
+        task.defer(function()
+            tryRegisterWorld(inst)
+            watchFolder(inst)
+        end)
     end)
     connect(Workspace.ChildRemoved, function(inst)
         if Runtime.WorldCache[inst] then
             Runtime.WorldCache[inst] = nil
-            local wd = Runtime.Drawings.World[inst]
-            if wd then
-                removeDrawing(wd.Label)
-                removeDrawing(wd.Bg)
-                Runtime.Drawings.World[inst] = nil
-            end
+            Runtime.WorldCount = math.max(0, Runtime.WorldCount - 1)
         end
     end)
 end
@@ -1232,16 +1287,17 @@ do
         return hit.Instance:IsDescendantOf(targetChar)
     end
 
-    local function getPartPosition(char, partPref, root, dist)
+    local function getPartPosition(data, partPref, dist)
+        local bones = data.Bones or {}
+        local root = data.Root
         local chosenPart = nil
-        local pos = nil
 
         if partPref == "Closest" then
             local center = Camera.ViewportSize * 0.5
             local bestD = math.huge
             for _, name in ipairs({ "Head", "UpperTorso", "Torso", "HumanoidRootPart", "LeftFoot", "RightFoot" }) do
-                local p = char:FindFirstChild(name)
-                if p and p:IsA("BasePart") then
+                local p = bones[name]
+                if p and p.Parent then
                     local sp, vis = Camera:WorldToViewportPoint(p.Position)
                     if vis and sp.Z > 0 then
                         local d2 = (Vector2.new(sp.X, sp.Y) - center).Magnitude
@@ -1254,16 +1310,16 @@ do
             end
         else
             for _, name in ipairs(BONE_ALIASES[partPref] or BONE_ALIASES.Head) do
-                local p = char:FindFirstChild(name)
-                if p and p:IsA("BasePart") then
+                local p = bones[name]
+                if p and p.Parent then
                     chosenPart = p
                     break
                 end
             end
         end
 
-        chosenPart = chosenPart or char:FindFirstChild("Head") or root
-        pos = chosenPart.Position
+        chosenPart = chosenPart or data.Head or root
+        local pos = chosenPart.Position
 
         if partPref == "Neck" and chosenPart.Name == "Head" then
             pos = pos - Vector3.new(0, 0.55, 0)
@@ -1271,9 +1327,8 @@ do
             pos = pos - Vector3.new(0, 2.5, 0)
         end
 
-        -- Adaptive Aim: drift towards center of mass at longer ranges
         if Config.Aimbot.AdaptiveAim and dist > 120 then
-            local chest = char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso") or root
+            local chest = bones.UpperTorso or bones.Torso or root
             if chest then
                 local alpha = math.clamp((dist - 120) / math.max(Config.Aimbot.MaxDistance - 120, 100), 0, 0.85)
                 pos = pos:Lerp(chest.Position, alpha)
@@ -1283,14 +1338,17 @@ do
         return chosenPart, pos
     end
 
-    local function passesFilters(plr, char, hum, cfg)
+    local function passesFilters(plr, data, cfg)
+        local hum = data.Humanoid
         if cfg.IgnoreDead and (not hum or hum.Health <= 0) then return false end
-        if cfg.IgnoreTeammates and GameState.IsTeammate(plr) then return false end
+        if cfg.IgnoreTeammates and data.IsMate then return false end
         if cfg.IgnoreFriends and GameState.IsFriend(plr) then return false end
-        local flags = GameState.GetPlayerFlags(plr, char, hum)
-        if cfg.IgnoreHandcuffed and flags.Handcuffed then return false end
-        if cfg.IgnoreDowned and flags.Downed then return false end
-        if cfg.IgnoreHidden and flags.Hidden then return false end
+        local flags = data.Flags
+        if flags then
+            if cfg.IgnoreHandcuffed and flags.Handcuffed then return false end
+            if cfg.IgnoreDowned and flags.Downed then return false end
+            if cfg.IgnoreHidden and flags.Hidden then return false end
+        end
         return true
     end
 
@@ -1304,11 +1362,11 @@ do
         local currentCandidate = nil
 
         for plr, data in pairs(Runtime.PlayerCache) do
-            local char, hum, root = data.Character, data.Humanoid, data.Root
-            if char and char.Parent and root and root.Parent and passesFilters(plr, char, hum, cfg) then
+            local char, root = data.Character, data.Root
+            if char and char.Parent and root and root.Parent and passesFilters(plr, data, cfg) then
                 local worldDist = (root.Position - camPos).Magnitude
                 if worldDist <= maxDist then
-                    local part, pos = getPartPosition(char, partPref, root, worldDist)
+                    local part, pos = getPartPosition(data, partPref, worldDist)
                     local sp, onScreen = Camera:WorldToViewportPoint(pos)
                     if onScreen and sp.Z > 0 then
                         local fovDist = (Vector2.new(sp.X, sp.Y) - center).Magnitude
@@ -1474,17 +1532,22 @@ do
             Snap = newDrawing("Line", { Visible = false, Thickness = 1.1 }),
             Look = newDrawing("Line", { Visible = false, Thickness = 1.4, Color = Color3.fromRGB(255, 224, 96) }),
             HeadDot = newDrawing("Circle", { Visible = false, Filled = true, Radius = 3.0 }),
+            _Hidden = true,
         }
         Runtime.Drawings.Players[plr] = e
         return e
     end
 
     local function hideEntry(e)
-        for _, v in pairs(e) do
-            if type(v) == "table" then
-                for _, d in pairs(v) do if d then d.Visible = false end end
-            elseif v then
-                v.Visible = false
+        if e._Hidden then return end
+        e._Hidden = true
+        for k, v in pairs(e) do
+            if k ~= "_Hidden" then
+                if type(v) == "table" then
+                    for _, d in pairs(v) do if d then d.Visible = false end end
+                elseif v then
+                    v.Visible = false
+                end
             end
         end
     end
@@ -1527,8 +1590,8 @@ do
                 hideEntry(e)
             else
                 local isDead = not hum or hum.Health <= 0
-                local isMate = GameState.IsTeammate(plr)
-                local role = GameState.GetPlayerRole(plr, char)
+                local isMate = data.IsMate == true
+                local role = data.Role or "Others"
                 if GameState.IsFriend(plr) then role = "Friends" end
                 local catCfg = Config.ESP.Categories[role] or Config.ESP.Categories.Others
                 local maxD = math.min(Config.ESP.MaxDistance, catCfg.MaxDistance or 900)
@@ -1552,7 +1615,9 @@ do
                     if not onScreen or sp.Z <= 0 then
                         hideEntry(e)
                     else
-                        local flags = GameState.GetPlayerFlags(plr, char, hum)
+                        e._Hidden = false
+                        local flags = data.Flags or {}
+                        local bones = data.Bones or {}
                         local alpha = 1.0
                         if Config.ESP.DistanceFade and not lowRes then
                             alpha = math.clamp(1.15 - (dist / math.max(maxD, 1)) * 0.65, 0.35, 1.0)
@@ -1608,9 +1673,8 @@ do
 
                         -- Top Label (Clan Tag + Nickname + Role)
                         local topParts = {}
-                        if Config.ESP.ClanTag and catCfg.ClanTag then
-                            local clan = GameState.GetClanTag(plr, char)
-                            if clan then table.insert(topParts, clan) end
+                        if Config.ESP.ClanTag and catCfg.ClanTag and data.Clan then
+                            table.insert(topParts, data.Clan)
                         end
                         if Config.ESP.Nickname and catCfg.Name then
                             table.insert(topParts, plr.DisplayName or plr.Name)
@@ -1694,16 +1758,16 @@ do
                             e.BadgeText.Visible = false
                         end
 
-                        -- Skeleton
+                        -- Skeleton (uses cached bone refs)
                         if (Config.ESP.Skeleton or catCfg.Skeleton) and not lowRes then
-                            local links = char:FindFirstChild("UpperTorso") and SKELETON_R15 or SKELETON_R6
+                            local links = bones.UpperTorso and SKELETON_R15 or SKELETON_R6
                             local skelCol = catCfg.SkeletonColor or Config.ESP.SkeletonColor
                             for i = 1, #SKELETON_R15 do
                                 local l = e.Skeleton[i]
                                 local pair = links[i]
                                 if l and pair then
-                                    local pA, pB = char:FindFirstChild(pair[1]), char:FindFirstChild(pair[2])
-                                    if pA and pB then
+                                    local pA, pB = bones[pair[1]], bones[pair[2]]
+                                    if pA and pB and pA.Parent and pB.Parent then
                                         local sA, vA = Camera:WorldToViewportPoint(pA.Position)
                                         local sB, vB = Camera:WorldToViewportPoint(pB.Position)
                                         if vA and vB and sA.Z > 0 and sB.Z > 0 then
@@ -1716,7 +1780,7 @@ do
                                 end
                             end
                         else
-                            for _, l in ipairs(e.Skeleton) do if l then l.Visible = false end end
+                            for _, l in ipairs(e.Skeleton) do if l and l.Visible then l.Visible = false end end
                         end
 
                         -- Head Dot
@@ -1822,100 +1886,117 @@ do
         end
     end
 
+    local MAX_WORLD_LABELS = 36
+    local function getWorldLabel(idx)
+        local lbl = Runtime.Drawings.WorldPool[idx]
+        if not lbl then
+            lbl = newDrawing("Text", { Visible = false, Center = true, Outline = true, Size = 11 })
+            Runtime.Drawings.WorldPool[idx] = lbl
+        end
+        return lbl
+    end
+
     function VisualsEngine.UpdateWorld()
         local espOn = Config.ESP.Enabled and Runtime.BindStates.ESP.Toggled and not Config.Misc.PanicMode
         local camPos = Camera.CFrame.Position
         local totalLootVal = 0
         local nearestGrenadeDist = math.huge
         local nearestGrenadeInfo = nil
+        local shownCount = 0
 
-        for inst, info in pairs(Runtime.WorldCache) do
-            local wd = Runtime.Drawings.World[inst]
-            if not wd then
-                wd = { Label = newDrawing("Text", { Visible = false, Center = true, Outline = true, Size = 11 }) }
-                Runtime.Drawings.World[inst] = wd
-            end
-
-            if not inst or not inst.Parent or not info.Part or not info.Part.Parent then
-                Runtime.WorldCache[inst] = nil
-                if wd.Label then wd.Label.Visible = false end
-            elseif not espOn then
-                if wd.Label then wd.Label.Visible = false end
-            else
-                local dist = (info.Part.Position - camPos).Magnitude
-                local show = false
-                local col = Color3.new(1, 1, 1)
-                local txt = info.Name
-
-                if info.Category == "Grenade" then
-                    if Config.World.GrenadeWarning and dist <= Config.World.GrenadeWarningRadius then
-                        if dist < nearestGrenadeDist then
-                            nearestGrenadeDist = dist
-                            nearestGrenadeInfo = info
-                        end
-                        show = true
-                        col = Config.Radar.Colors.Grenade
-                        local rem = math.max(0, info.FuseTime - (os.clock() - info.CreatedAt))
-                        local parts = { "GRENADE" }
-                        if Config.World.GrenadeFuseTimer then table.insert(parts, string.format("%.1fs", rem)) end
-                        if Config.World.GrenadeThrowerName and info.Thrower then table.insert(parts, info.Thrower) end
-                        table.insert(parts, string.format("%dm", math.floor(dist)))
-                        txt = table.concat(parts, " | ")
-                    end
+        if espOn then
+            for inst, info in pairs(Runtime.WorldCache) do
+                if not inst or not inst.Parent or not info.Part or not info.Part.Parent then
+                    Runtime.WorldCache[inst] = nil
+                    Runtime.WorldCount = math.max(0, Runtime.WorldCount - 1)
                 else
-                    local catCfg = Config.World.Categories[info.Category]
-                    if catCfg and catCfg.Enabled and dist <= catCfg.MaxDistance then
-                        show = true
-                        col = catCfg.Color
-                        if info.Category == "Ground Loot" then
-                            if not Config.World.GroundLootESP or dist > Config.World.MaxLootDistance or not GameState.PassesRarity(info.Rarity) then
-                                show = false
-                            elseif Config.World.LootRarityTint then
-                                col = GameState.RarityColor(info.Rarity, col)
-                            end
-                        elseif info.Category == "Cash" and not Config.World.CashNodes then
-                            show = false
-                        elseif info.Category == "Vehicles" and not Config.World.VehicleESP then
-                            show = false
-                        end
+                    local diff = info.Part.Position - camPos
+                    local distSq = diff.X * diff.X + diff.Y * diff.Y + diff.Z * diff.Z
 
-                        if show and (info.Category == "Ground Loot" or info.Category == "Cash" or info.Category == "Safes" or info.Category == "Containers") then
-                            if Config.World.HideEmptyLoot and GameState.IsEmptyWorld(inst) then
-                                show = false
-                            elseif info.Value > 0 and info.Value < Config.World.MinCashValue then
-                                show = false
+                    if info.Category == "Grenade" then
+                        local warnR = Config.World.GrenadeWarningRadius
+                        if Config.World.GrenadeWarning and distSq <= (warnR * warnR) then
+                            local dist = math.sqrt(distSq)
+                            if dist < nearestGrenadeDist then
+                                nearestGrenadeDist = dist
+                                nearestGrenadeInfo = info
+                            end
+                            if shownCount < MAX_WORLD_LABELS then
+                                local sp, onScreen = Camera:WorldToViewportPoint(info.Part.Position)
+                                if onScreen and sp.Z > 0 then
+                                    shownCount = shownCount + 1
+                                    local lbl = getWorldLabel(shownCount)
+                                    if lbl then
+                                        local rem = math.max(0, info.FuseTime - (os.clock() - info.CreatedAt))
+                                        local parts = { "GRENADE" }
+                                        if Config.World.GrenadeFuseTimer then table.insert(parts, string.format("%.1fs", rem)) end
+                                        if Config.World.GrenadeThrowerName and info.Thrower then table.insert(parts, info.Thrower) end
+                                        table.insert(parts, string.format("%dm", math.floor(dist)))
+                                        lbl.Text = table.concat(parts, " | ")
+                                        lbl.Position = Vector2.new(sp.X, sp.Y)
+                                        lbl.Color = Config.Radar.Colors.Grenade
+                                        lbl.Visible = true
+                                    end
+                                end
                             end
                         end
-
-                        if show then
-                            if info.Value > 0 then
-                                totalLootVal = totalLootVal + info.Value
-                            end
-                            local labelParts = {}
-                            if catCfg.Name then table.insert(labelParts, info.Name) end
-                            if Config.World.LootValueDisplay and info.Value > 0 then
-                                table.insert(labelParts, "$" .. tostring(info.Value))
-                            end
-                            if catCfg.Distance then table.insert(labelParts, string.format("[%dm]", math.floor(dist))) end
-                            txt = table.concat(labelParts, " ")
-                        end
-                    end
-                end
-
-                if show and wd.Label then
-                    local sp, onScreen = Camera:WorldToViewportPoint(info.Part.Position)
-                    if onScreen and sp.Z > 0 then
-                        wd.Label.Text = txt
-                        wd.Label.Position = Vector2.new(sp.X, sp.Y)
-                        wd.Label.Color = col
-                        wd.Label.Visible = true
                     else
-                        wd.Label.Visible = false
+                        local catCfg = Config.World.Categories[info.Category]
+                        local maxD = catCfg and catCfg.MaxDistance or 0
+                        if catCfg and catCfg.Enabled and distSq <= (maxD * maxD) then
+                            local show = true
+                            local col = catCfg.Color
+                            if info.Category == "Ground Loot" then
+                                if not Config.World.GroundLootESP or distSq > (Config.World.MaxLootDistance * Config.World.MaxLootDistance) or not GameState.PassesRarity(info.Rarity) then
+                                    show = false
+                                elseif Config.World.LootRarityTint then
+                                    col = GameState.RarityColor(info.Rarity, col)
+                                end
+                            elseif info.Category == "Cash" and not Config.World.CashNodes then
+                                show = false
+                            elseif info.Category == "Vehicles" and not Config.World.VehicleESP then
+                                show = false
+                            end
+
+                            if show and (info.Category == "Ground Loot" or info.Category == "Cash" or info.Category == "Safes" or info.Category == "Containers") then
+                                if Config.World.HideEmptyLoot and info.Empty then
+                                    show = false
+                                elseif info.Value > 0 and info.Value < Config.World.MinCashValue then
+                                    show = false
+                                end
+                            end
+
+                            if show then
+                                if info.Value > 0 then totalLootVal = totalLootVal + info.Value end
+                                if shownCount < MAX_WORLD_LABELS then
+                                    local sp, onScreen = Camera:WorldToViewportPoint(info.Part.Position)
+                                    if onScreen and sp.Z > 0 then
+                                        shownCount = shownCount + 1
+                                        local lbl = getWorldLabel(shownCount)
+                                        if lbl then
+                                            local labelParts = {}
+                                            if catCfg.Name then table.insert(labelParts, info.Name) end
+                                            if Config.World.LootValueDisplay and info.Value > 0 then
+                                                table.insert(labelParts, "$" .. tostring(info.Value))
+                                            end
+                                            if catCfg.Distance then table.insert(labelParts, string.format("[%dm]", math.floor(math.sqrt(distSq)))) end
+                                            lbl.Text = table.concat(labelParts, " ")
+                                            lbl.Position = Vector2.new(sp.X, sp.Y)
+                                            lbl.Color = col
+                                            lbl.Visible = true
+                                        end
+                                    end
+                                end
+                            end
+                        end
                     end
-                elseif wd.Label then
-                    wd.Label.Visible = false
                 end
             end
+        end
+
+        for i = shownCount + 1, #Runtime.Drawings.WorldPool do
+            local lbl = Runtime.Drawings.WorldPool[i]
+            if lbl and lbl.Visible then lbl.Visible = false end
         end
 
         -- Total Loot Value One-Line Summary
@@ -2053,6 +2134,8 @@ do
     R.Count = newDrawing("Text", { Visible = false, Size = 11, Center = false, Outline = true, Color = Color3.new(1, 1, 1) })
 
     local function hideAll()
+        if R._Hidden then return end
+        R._Hidden = true
         for _, d in pairs({ R.Bg, R.Border, R.CircleBg, R.CircleBorder, R.Center, R.Count }) do
             if d then d.Visible = false end
         end
@@ -2060,11 +2143,11 @@ do
             for _, d in ipairs(list) do if d then d.Visible = false end end
         end
         for _, slot in ipairs(R.Dots) do
-            if slot.Dot then slot.Dot.Visible = false end
-            if slot.Label then slot.Label.Visible = false end
-            if slot.Ring then slot.Ring.Visible = false end
+            if slot.Dot and slot.Dot.Visible then slot.Dot.Visible = false end
+            if slot.Label and slot.Label.Visible then slot.Label.Visible = false end
+            if slot.Ring and slot.Ring.Visible then slot.Ring.Visible = false end
         end
-        for _, ea in ipairs(R.EdgeArrows) do if ea then ea.Visible = false end end
+        for _, ea in ipairs(R.EdgeArrows) do if ea and ea.Visible then ea.Visible = false end end
     end
 
     local function getDotSlot(idx)
@@ -2085,6 +2168,7 @@ do
         end
         local localRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
         if not localRoot then hideAll(); return end
+        R._Hidden = false
 
         local vp = Camera.ViewportSize
         local sz = Config.Radar.Size
@@ -2277,37 +2361,42 @@ do
             for plr, data in pairs(Runtime.PlayerCache) do
                 if data.Root and data.Root.Parent then
                     local dead = not data.Humanoid or data.Humanoid.Health <= 0
-                    local col = dead and Config.Radar.Colors.Dead or (GameState.IsTeammate(plr) and Config.Radar.Colors.Ally or Config.Radar.Colors.Enemy)
+                    local col = dead and Config.Radar.Colors.Dead or (data.IsMate and Config.Radar.Colors.Ally or Config.Radar.Colors.Enemy)
                     plotContact(data.Root.Position, col, nil, false)
                 end
             end
         end
 
+        local rangeSq = (Config.Radar.Range * 1.35) ^ 2
         for inst, info in pairs(Runtime.WorldCache) do
             if inst.Parent and info.Part and info.Part.Parent then
-                if info.Category == "Grenade" and Config.Radar.Filters.Grenades then
-                    plotContact(info.Part.Position, Config.Radar.Colors.Grenade, "!", true)
-                elseif info.Category == "Vehicles" and Config.Radar.Filters.Vehicles then
-                    plotContact(info.Part.Position, Config.Radar.Colors.Vehicle, nil, false)
-                elseif info.Category == "Containers" and Config.Radar.Filters.Containers then
-                    plotContact(info.Part.Position, Config.Radar.Colors.Container, info.Name, false)
-                elseif info.Category == "Safes" and Config.Radar.Filters.Safes then
-                    plotContact(info.Part.Position, Config.Radar.Colors.Safe, "SAFE", false)
-                elseif info.Category == "Cash" and Config.Radar.Filters.Cash then
-                    plotContact(info.Part.Position, Config.Radar.Colors.Cash, "$", false)
-                elseif info.Category == "Ground Loot" and Config.Radar.Filters.Weapons and info.WeaponCat and Config.Radar.WeaponCategories[info.WeaponCat] then
-                    plotContact(info.Part.Position, Config.Radar.Colors.Weapon, info.WeaponCat, false)
+                local diff = info.Part.Position - originPos
+                if (diff.X * diff.X + diff.Z * diff.Z) <= rangeSq or Config.Radar.EdgeArrows then
+                    if info.Category == "Grenade" and Config.Radar.Filters.Grenades then
+                        plotContact(info.Part.Position, Config.Radar.Colors.Grenade, "!", true)
+                    elseif info.Category == "Vehicles" and Config.Radar.Filters.Vehicles then
+                        plotContact(info.Part.Position, Config.Radar.Colors.Vehicle, nil, false)
+                    elseif info.Category == "Containers" and Config.Radar.Filters.Containers then
+                        plotContact(info.Part.Position, Config.Radar.Colors.Container, info.Name, false)
+                    elseif info.Category == "Safes" and Config.Radar.Filters.Safes then
+                        plotContact(info.Part.Position, Config.Radar.Colors.Safe, "SAFE", false)
+                    elseif info.Category == "Cash" and Config.Radar.Filters.Cash then
+                        plotContact(info.Part.Position, Config.Radar.Colors.Cash, "$", false)
+                    elseif info.Category == "Ground Loot" and Config.Radar.Filters.Weapons and info.WeaponCat and Config.Radar.WeaponCategories[info.WeaponCat] then
+                        plotContact(info.Part.Position, Config.Radar.Colors.Weapon, info.WeaponCat, false)
+                    end
                 end
             end
         end
 
         for i = dotIdx + 1, #R.Dots do
-            R.Dots[i].Dot.Visible = false
-            R.Dots[i].Label.Visible = false
-            R.Dots[i].Ring.Visible = false
+            local slot = R.Dots[i]
+            if slot.Dot.Visible then slot.Dot.Visible = false end
+            if slot.Label.Visible then slot.Label.Visible = false end
+            if slot.Ring.Visible then slot.Ring.Visible = false end
         end
         for i = edgeIdx + 1, #R.EdgeArrows do
-            R.EdgeArrows[i].Visible = false
+            if R.EdgeArrows[i].Visible then R.EdgeArrows[i].Visible = false end
         end
 
         if Config.Radar.EntityCount then
@@ -2427,52 +2516,55 @@ do
             end
         end
 
-        -- Status Bar (Top / Bottom)
-        if Runtime.Drawings.StatusBarBg and Runtime.Drawings.StatusBarText then
-            if not panic and Config.Misc.StatusBar ~= "Off" then
-                local sbParts = { "k1ngcheef's vault" }
-                if Config.Misc.FPSCounter then table.insert(sbParts, string.format("FPS: %d", Runtime.FpsValue)) end
-                if Config.Misc.KillCounter then table.insert(sbParts, string.format("Kills: %d", Runtime.Kills)) end
-                if Config.Misc.SessionTimer then
-                    local elapsed = math.floor(now - Runtime.StartTime)
-                    table.insert(sbParts, string.format("%02d:%02d", math.floor(elapsed / 60), elapsed % 60))
-                end
-                table.insert(sbParts, "Backend: " .. Config.Misc.MemoryBackend)
-                local by = (Config.Misc.StatusBar == "Top") and 0 or (vp.Y - 22)
-                Runtime.Drawings.StatusBarBg.Position = Vector2.new(0, by)
-                Runtime.Drawings.StatusBarBg.Size = Vector2.new(vp.X, 22)
-                Runtime.Drawings.StatusBarBg.Color = Config.UI.Theme.Header
-                Runtime.Drawings.StatusBarBg.Visible = true
-                Runtime.Drawings.StatusBarText.Text = table.concat(sbParts, "   |   ")
-                Runtime.Drawings.StatusBarText.Position = Vector2.new(vp.X * 0.5, by + 4)
-                Runtime.Drawings.StatusBarText.Color = Config.UI.Theme.Text
-                Runtime.Drawings.StatusBarText.Visible = true
-            else
-                Runtime.Drawings.StatusBarBg.Visible = false
-                Runtime.Drawings.StatusBarText.Visible = false
-            end
-        end
+        -- Status Bar & Local HUD (throttled to 5Hz so we don't rebuild strings/write drawings every frame)
+        if (now - Runtime.LastHudTick) >= 0.2 then
+            Runtime.LastHudTick = now
 
-        -- Local HUD (Own Health / Armor / Status)
-        if Runtime.Drawings.LocalHudBg and Runtime.Drawings.LocalHudText then
-            local char = LocalPlayer.Character
-            local hum = char and char:FindFirstChildOfClass("Humanoid")
-            if not panic and Config.Misc.LocalHUD and hum then
-                local flags = GameState.GetPlayerFlags(LocalPlayer, char, hum)
-                local armor = LocalPlayer:GetAttribute("Armor") or char:GetAttribute("Armor") or 0
-                local st = flags.Hidden and L("HiddenBadge") or (flags.SeatVehicle or "ACTIVE")
-                local txt = string.format("HP: %d/%d  |  ARMOR: %d  |  %s", math.floor(hum.Health), math.floor(hum.MaxHealth), tonumber(armor) or 0, st)
-                Runtime.Drawings.LocalHudBg.Position = Vector2.new(16, vp.Y - 64)
-                Runtime.Drawings.LocalHudBg.Size = Vector2.new(255, 24)
-                Runtime.Drawings.LocalHudBg.Color = Config.UI.Theme.Card
-                Runtime.Drawings.LocalHudBg.Visible = true
-                Runtime.Drawings.LocalHudText.Text = txt
-                Runtime.Drawings.LocalHudText.Position = Vector2.new(24, vp.Y - 59)
-                Runtime.Drawings.LocalHudText.Color = Config.UI.Theme.Good
-                Runtime.Drawings.LocalHudText.Visible = true
-            else
-                Runtime.Drawings.LocalHudBg.Visible = false
-                Runtime.Drawings.LocalHudText.Visible = false
+            if Runtime.Drawings.StatusBarBg and Runtime.Drawings.StatusBarText then
+                if not panic and Config.Misc.StatusBar ~= "Off" then
+                    local sbParts = { "k1ngcheef's vault" }
+                    if Config.Misc.FPSCounter then table.insert(sbParts, string.format("FPS: %d", Runtime.FpsValue)) end
+                    if Config.Misc.KillCounter then table.insert(sbParts, string.format("Kills: %d", Runtime.Kills)) end
+                    if Config.Misc.SessionTimer then
+                        local elapsed = math.floor(now - Runtime.StartTime)
+                        table.insert(sbParts, string.format("%02d:%02d", math.floor(elapsed / 60), elapsed % 60))
+                    end
+                    table.insert(sbParts, "Backend: " .. Config.Misc.MemoryBackend)
+                    local by = (Config.Misc.StatusBar == "Top") and 0 or (vp.Y - 22)
+                    Runtime.Drawings.StatusBarBg.Position = Vector2.new(0, by)
+                    Runtime.Drawings.StatusBarBg.Size = Vector2.new(vp.X, 22)
+                    Runtime.Drawings.StatusBarBg.Color = Config.UI.Theme.Header
+                    Runtime.Drawings.StatusBarBg.Visible = true
+                    Runtime.Drawings.StatusBarText.Text = table.concat(sbParts, "   |   ")
+                    Runtime.Drawings.StatusBarText.Position = Vector2.new(vp.X * 0.5, by + 4)
+                    Runtime.Drawings.StatusBarText.Color = Config.UI.Theme.Text
+                    Runtime.Drawings.StatusBarText.Visible = true
+                else
+                    if Runtime.Drawings.StatusBarBg.Visible then Runtime.Drawings.StatusBarBg.Visible = false end
+                    if Runtime.Drawings.StatusBarText.Visible then Runtime.Drawings.StatusBarText.Visible = false end
+                end
+            end
+
+            if Runtime.Drawings.LocalHudBg and Runtime.Drawings.LocalHudText then
+                local char = LocalPlayer.Character
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                if not panic and Config.Misc.LocalHUD and hum then
+                    local flags = GameState.GetPlayerFlags(LocalPlayer, char, hum)
+                    local armor = LocalPlayer:GetAttribute("Armor") or char:GetAttribute("Armor") or 0
+                    local st = flags.Hidden and L("HiddenBadge") or (flags.SeatVehicle or "ACTIVE")
+                    local txt = string.format("HP: %d/%d  |  ARMOR: %d  |  %s", math.floor(hum.Health), math.floor(hum.MaxHealth), tonumber(armor) or 0, st)
+                    Runtime.Drawings.LocalHudBg.Position = Vector2.new(16, vp.Y - 64)
+                    Runtime.Drawings.LocalHudBg.Size = Vector2.new(255, 24)
+                    Runtime.Drawings.LocalHudBg.Color = Config.UI.Theme.Card
+                    Runtime.Drawings.LocalHudBg.Visible = true
+                    Runtime.Drawings.LocalHudText.Text = txt
+                    Runtime.Drawings.LocalHudText.Position = Vector2.new(24, vp.Y - 59)
+                    Runtime.Drawings.LocalHudText.Color = Config.UI.Theme.Good
+                    Runtime.Drawings.LocalHudText.Visible = true
+                else
+                    if Runtime.Drawings.LocalHudBg.Visible then Runtime.Drawings.LocalHudBg.Visible = false end
+                    if Runtime.Drawings.LocalHudText.Visible then Runtime.Drawings.LocalHudText.Visible = false end
+                end
             end
         end
     end
@@ -2543,17 +2635,22 @@ do
             if stVal and stVal:IsA("NumberValue") then stVal.Value = 100 end
         end
 
-        -- Instant / Auto Interact via Potassium fireproximityprompt
-        if (Config.Misc.InstantInteract or Config.Misc.AutoInteractCash) and Env.FirePrompt then
+        -- Instant / Auto Interact via Potassium fireproximityprompt (throttled to 0.15s)
+        local now = os.clock()
+        if (Config.Misc.InstantInteract or Config.Misc.AutoInteractCash) and Env.FirePrompt and (now - Runtime.LastInteractTick) >= 0.15 then
+            Runtime.LastInteractTick = now
             local myPos = root.Position
             for inst, info in pairs(Runtime.WorldCache) do
-                if inst.Parent and info.Part and (info.Part.Position - myPos).Magnitude <= 14 then
-                    if Config.Misc.AutoInteractCash and (info.Category == "Cash" or info.Category == "Ground Loot") then
-                        local prompt = inst:FindFirstChildWhichIsA("ProximityPrompt", true)
-                        if prompt and prompt.Enabled then pcall(Env.FirePrompt, prompt) end
-                    elseif Config.Misc.InstantInteract then
-                        local prompt = inst:FindFirstChildWhichIsA("ProximityPrompt", true)
-                        if prompt and prompt.HoldDuration > 0 then prompt.HoldDuration = 0 end
+                if inst.Parent and info.Part then
+                    local d = info.Part.Position - myPos
+                    if (d.X * d.X + d.Y * d.Y + d.Z * d.Z) <= 196 then
+                        if Config.Misc.AutoInteractCash and (info.Category == "Cash" or info.Category == "Ground Loot") then
+                            local prompt = inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+                            if prompt and prompt.Enabled then pcall(Env.FirePrompt, prompt) end
+                        elseif Config.Misc.InstantInteract then
+                            local prompt = inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+                            if prompt and prompt.HoldDuration > 0 then prompt.HoldDuration = 0 end
+                        end
                     end
                 end
             end
@@ -3626,22 +3723,39 @@ connect(RunService.RenderStepped, function(dt)
     MiscEngine.UpdateMovement(dt)
     MiscEngine.UpdateHUD()
 
-    local doVisuals = true
-    if Config.Settings.LowResourceMode then
-        lowResAccum = lowResAccum + dt
-        if lowResAccum < 0.05 then doVisuals = false else lowResAccum = 0 end
+    local now = os.clock()
+    local lowRes = Config.Settings.LowResourceMode
+    local playerStep = lowRes and 0.033 or 0
+    local worldStep = lowRes and 0.08 or 0.04
+
+    if playerStep == 0 or (now - lowResAccum) >= playerStep then
+        lowResAccum = now
+        VisualsEngine.UpdatePlayers()
     end
 
-    if doVisuals then
-        VisualsEngine.UpdatePlayers()
+    if (now - Runtime.LastWorldTick) >= worldStep then
+        Runtime.LastWorldTick = now
         VisualsEngine.UpdateWorld()
+    end
+
+    if (now - Runtime.LastRadarTick) >= worldStep then
+        Runtime.LastRadarTick = now
         RadarEngine.Update()
     end
 
-    local now = os.clock()
-    if (now - Runtime.LastSlowTick) >= 0.35 then
+    if (now - Runtime.LastFlagTick) >= 0.25 then
+        Runtime.LastFlagTick = now
+        CacheEngine.RefreshPlayerStates()
+    end
+
+    if (now - Runtime.LastSlowTick) >= 0.45 then
         Runtime.LastSlowTick = now
         VisualsEngine.UpdateChams()
+        for inst, info in pairs(Runtime.WorldCache) do
+            if inst.Parent then
+                info.Empty = GameState.IsEmptyWorld(inst)
+            end
+        end
     end
 
     if Config.Settings.AutoSave and (now - Runtime.LastAutoSave) >= Config.Settings.AutoSaveInterval then
@@ -3668,11 +3782,11 @@ _G.__K1NGCHEEF_RR_CLEANUP = function()
     for plr in pairs(Runtime.Drawings.Players) do
         CacheEngine.ClearPlayerVisuals(plr)
     end
-    for inst, wd in pairs(Runtime.Drawings.World) do
-        removeDrawing(wd.Label)
-        removeDrawing(wd.Bg)
-        Runtime.Drawings.World[inst] = nil
+    for _, lbl in ipairs(Runtime.Drawings.WorldPool) do
+        removeDrawing(lbl)
     end
+    table.clear(Runtime.Drawings.WorldPool)
+    table.clear(Runtime.WorldCache)
 
     local D = Runtime.Drawings
     for _, d in pairs({ D.FOV, D.AimPoint, D.CrosshairCircle, D.Watermark, D.StatusBarBg, D.StatusBarText, D.LocalHudBg, D.LocalHudText, D.LootSummaryBg, D.LootSummaryText, D.GrenadeWarnText }) do
