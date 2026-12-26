@@ -519,6 +519,7 @@ local Runtime = {
     },
     CurrentTarget = nil,      -- { Player, Part, Pos, ScreenDist }
     CurrentAimPoint = nil,
+    AimActive = false,
     LastTriggerShot = 0,
     TriggerPendingSince = 0,
     Kills = 0,
@@ -550,6 +551,7 @@ local Runtime = {
     PlayerFlyBG = nil,
     PlayerFlyRoot = nil,
     OldNamecall = nil,
+    OldIndex = nil,
 
     Drawings = {
         FOV = nil,
@@ -869,12 +871,13 @@ do
         if GameState.IsFriend(plr) and Config.Friends.RoleOverride == "Ally" then
             return true
         end
-        if LocalPlayer.Team and plr.Team and LocalPlayer.Team == plr.Team then
-            return true
-        end
-        local r1 = GameState.GetPlayerRole(LocalPlayer, LocalPlayer.Character)
-        local r2 = GameState.GetPlayerRole(plr, plr.Character)
-        return r1 ~= "Others" and r1 == r2
+        -- Only a real shared team/faction counts. Comparing role buckets (Citizens vs Citizens)
+        -- marked every civilian on the server as a teammate and filtered them out of the ESP.
+        local lt, pt = LocalPlayer.Team, plr.Team
+        if lt and pt then return lt == pt end
+        local lf = readAttrOrVal(LocalPlayer, { "Team", "Faction", "Side" }) or readAttrOrVal(LocalPlayer.Character, { "Team", "Faction", "Side" })
+        local pf = readAttrOrVal(plr, { "Team", "Faction", "Side" }) or readAttrOrVal(plr.Character, { "Team", "Faction", "Side" })
+        return lf ~= nil and pf ~= nil and lf == pf
     end
 
     function GameState.GetClanTag(plr, char)
@@ -1115,35 +1118,47 @@ do
         end
     end
 
+    local cacheCharacter
+
     function CacheEngine.RefreshPlayerStates()
         for _, plr in ipairs(Players:GetPlayers()) do
-            if plr ~= LocalPlayer and plr.Character and plr.Character.Parent and not Runtime.PlayerCache[plr] then
-                local hum = plr.Character:FindFirstChildOfClass("Humanoid")
-                local root = plr.Character:FindFirstChild("HumanoidRootPart")
-                if hum and root then
-                    task.spawn(cacheCharacter, plr, plr.Character)
+            if plr ~= LocalPlayer then
+                local liveChar = plr.Character
+                local data = Runtime.PlayerCache[plr]
+                if liveChar and liveChar.Parent and not data then
+                    task.spawn(cacheCharacter, plr, liveChar)
+                elseif liveChar and liveChar.Parent and data and data.Character ~= liveChar then
+                    task.spawn(cacheCharacter, plr, liveChar)
                 end
             end
         end
         for plr, data in pairs(Runtime.PlayerCache) do
             local char, hum = data.Character, data.Humanoid
-            if char and char.Parent then
+            if not plr.Parent then
+                Runtime.PlayerCache[plr] = nil
+            elseif char and char.Parent then
                 data.Role = GameState.GetPlayerRole(plr, char)
                 data.IsMate = GameState.IsTeammate(plr)
                 data.Clan = GameState.GetClanTag(plr, char)
-                data.Flags = GameState.GetPlayerFlags(plr, char, hum)
+                if not data.Flags or (os.clock() - (data.FlagsAt or 0)) >= 0.2 then
+                    data.Flags = GameState.GetPlayerFlags(plr, char, hum)
+                    data.FlagsAt = os.clock()
+                end
                 if not data.Head or not data.Head.Parent then data.Head = char:FindFirstChild("Head") end
                 if not data.Root or not data.Root.Parent then data.Root = char:FindFirstChild("HumanoidRootPart") end
                 if not data.Humanoid or not data.Humanoid.Parent then data.Humanoid = char:FindFirstChildOfClass("Humanoid") end
+                data.Bones = collectBones(char)
             end
         end
     end
 
-    local function cacheCharacter(plr, char)
+    cacheCharacter = function(plr, char)
         if plr == LocalPlayer or not char then return end
         local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 4)
         local root = char:FindFirstChild("HumanoidRootPart") or char:WaitForChild("HumanoidRootPart", 4)
         if not hum or not root then return end
+        local existing = Runtime.PlayerCache[plr]
+        if existing and existing.Character == char then return end
 
         local data = {
             Character = char,
@@ -1479,7 +1494,7 @@ do
         return bs.Holding
     end
 
-    -- Potassium Silent Aim __namecall hook (un-cloneref'd RawWorkspace / RawCam, leaves __index & CameraModule untouched)
+    -- Potassium Silent Aim hooks (__namecall for world raycasts + camera ray builders, __index for Mouse.Hit/Target)
     if Env.HookMeta and Env.GetNamecall and Env.CheckCaller then
         local oldNamecall
         local inHook = false
@@ -1487,12 +1502,18 @@ do
         local function silentActive()
             if Runtime.Unloaded or inHook or Config.Misc.PanicMode then return false end
             if not Config.Aimbot.Enabled or Config.Aimbot.Mode ~= "SilentAim" then return false end
-            if not Runtime.CurrentAimPoint then return false end
-            return isAimbotActive()
+            if not Runtime.CurrentAimPoint or not Runtime.AimActive then return false end
+            return true
         end
 
-        -- Only redirect rays that actually belong to the local shooter. World rays, NPC AI rays and
-        -- camera/LOS rays share the same Raycast method and must pass through untouched.
+        local function callOldNamecall(self, args)
+            inHook = true
+            local ok, result = pcall(oldNamecall, self, table.unpack(args, 1, args.n))
+            inHook = false
+            if not ok then error(result, 0) end
+            return result
+        end
+
         local function isShotRay(origin, direction)
             if typeof(origin) ~= "Vector3" or typeof(direction) ~= "Vector3" then return false end
             if direction.Magnitude < 1 then return false end
@@ -1503,9 +1524,11 @@ do
                 or (char:FindFirstChild("HumanoidRootPart") and char.HumanoidRootPart.Position)
             ) or camPos
             if not camPos then return false end
-            if (origin - camPos).Magnitude > 14 and (origin - charPos).Magnitude > 14 then return false end
+            if (origin - camPos).Magnitude > 18 and (origin - charPos).Magnitude > 18 then return false end
+            -- Any ray leaving the local shooter/camera in roughly the camera's forward hemisphere.
+            -- Loosened from a tight cone so third-person muzzles and spread-shifted shot rays still match.
             local look = RawCam and RawCam.CFrame.LookVector or (Camera and Camera.CFrame.LookVector)
-            return look ~= nil and direction.Unit:Dot(look) > 0.55
+            return look ~= nil and direction.Unit:Dot(look) > 0.35
         end
 
         local function aimDirection(origin, dir)
@@ -1516,6 +1539,11 @@ do
         end
 
         oldNamecall = Env.HookMeta(game, "__namecall", Env.NewCClosure(function(self, ...)
+            -- Executor-side calls (including the aim-state checks below) must bypass before any state read,
+            -- otherwise isAimbotActive -> UserInputService:IsMouseButtonPressed re-enters this hook forever.
+            if Env.CheckCaller() then
+                return oldNamecall(self, ...)
+            end
             if not silentActive() then
                 return oldNamecall(self, ...)
             end
@@ -1527,23 +1555,29 @@ do
                     local dirIdx = (method == "Raycast") and 2 or 3
                     if isShotRay(args[1], args[dirIdx]) then
                         args[dirIdx] = aimDirection(args[1], args[dirIdx])
-                        inHook = true
-                        local result = oldNamecall(self, table.unpack(args, 1, args.n))
-                        inHook = false
-                        return result
+                        return callOldNamecall(self, args)
                     end
                 elseif method == "FindPartOnRayWithIgnoreList" or method == "FindPartOnRay" or method == "FindPartOnRayWithWhitelist" then
                     local args = table.pack(...)
                     local ray = args[1]
                     if typeof(ray) == "Ray" and isShotRay(ray.Origin, ray.Direction) then
                         args[1] = Ray.new(ray.Origin, aimDirection(ray.Origin, ray.Direction))
-                        inHook = true
-                        local result = oldNamecall(self, table.unpack(args, 1, args.n))
-                        inHook = false
-                        return result
+                        return callOldNamecall(self, args)
+                    end
+                elseif method == "GetPartBoundsInRadius" or method == "GetPartsInRadius" then
+                    -- grenade/splash style radius queries centred near the local shooter
+                    local args = table.pack(...)
+                    if typeof(args[1]) == "Vector3" and (args[1] - Runtime.CurrentAimPoint).Magnitude > 0.01 then
+                        local char = LocalPlayer.Character
+                        local near = char and char:FindFirstChild("HumanoidRootPart")
+                            and (args[1] - char.HumanoidRootPart.Position).Magnitude <= 30
+                        if near then
+                            args[1] = Runtime.CurrentAimPoint
+                            return callOldNamecall(self, args)
+                        end
                     end
                 end
-            elseif RawCam and self == RawCam and method == "ScreenPointToRay" then
+            elseif RawCam and self == RawCam and (method == "ScreenPointToRay" or method == "ViewportPointToRay") then
                 local camPos = RawCam.CFrame.Position
                 local toTarget = Runtime.CurrentAimPoint - camPos
                 if toTarget.Magnitude > 0.01 then
@@ -1553,6 +1587,38 @@ do
             return oldNamecall(self, ...)
         end))
         Runtime.OldNamecall = oldNamecall
+
+        -- Mouse.Hit / Target / UnitRay path: games that read the mouse point or target directly instead of
+        -- building their own ray still get the aim point while the silent aim bind is held.
+        local mouseOk, mouse = pcall(function() return LocalPlayer:GetMouse() end)
+        if mouseOk and mouse then
+            local oldIndex
+            local ok = pcall(function()
+                oldIndex = Env.HookMeta(game, "__index", Env.NewCClosure(function(self, key)
+                    if self == mouse and (key == "Hit" or key == "Target" or key == "UnitRay") then
+                        if Env.CheckCaller and Env.CheckCaller() then
+                            return oldIndex(self, key)
+                        end
+                        if silentActive() then
+                            local aimPos = Runtime.CurrentAimPoint
+                            if key == "Hit" then
+                                return CFrame.new(aimPos)
+                            elseif key == "Target" then
+                                local tgt = Runtime.CurrentTarget
+                                local part = tgt and (tgt.Part or tgt.Head)
+                                if part and part.Parent then return part end
+                                return nil
+                            elseif key == "UnitRay" then
+                                local camPos = RawCam and RawCam.CFrame.Position or (Camera and Camera.CFrame.Position)
+                                if camPos then return Ray.new(camPos, (aimPos - camPos).Unit) end
+                            end
+                        end
+                    end
+                    return oldIndex(self, key)
+                end))
+            end)
+            if ok and oldIndex then Runtime.OldIndex = oldIndex end
+        end
     end
 
     function CombatEngine.Step()
@@ -1560,11 +1626,13 @@ do
         if not Camera or Config.Misc.PanicMode then
             Runtime.CurrentTarget = nil
             Runtime.CurrentAimPoint = nil
+            Runtime.AimActive = false
             return
         end
 
         local center = Camera.ViewportSize * 0.5
         local aimActive = isAimbotActive()
+        Runtime.AimActive = aimActive
 
         if Config.Aimbot.Enabled then
             local tgt = CombatEngine.SelectTarget(Config.Aimbot, Config.Aimbot.AimPart, Config.Aimbot.FOVRadius, Config.Aimbot.MaxDistance)
@@ -1734,8 +1802,8 @@ do
                         predPos = predPos + vel * tSec
                     end
 
-                    local sp, onScreen = Camera:WorldToViewportPoint(predPos)
-                    if not onScreen or sp.Z <= 0 or sp.X < -250 or sp.X > vp.X + 250 or sp.Y < -250 or sp.Y > vp.Y + 250 then
+                    local sp, inViewport = Camera:WorldToViewportPoint(predPos)
+                    if not inViewport or sp.Z <= 0 or sp.X < -250 or sp.X > vp.X + 250 or sp.Y < -250 or sp.Y > vp.Y + 250 then
                         hideEntry(e)
                     else
                         e._Hidden = false
@@ -1751,12 +1819,19 @@ do
                             baseColor = Config.ESP.HandcuffedColor
                         end
 
-                        local headPos = data.Head and data.Head.Position or (predPos + Vector3.new(0, 2.2, 0))
-                        local topV = Camera:WorldToViewportPoint(headPos + Vector3.new(0, 0.65, 0))
-                        local botV = Camera:WorldToViewportPoint(predPos - Vector3.new(0, 2.8, 0))
-                        local h = math.max(math.abs(botV.Y - topV.Y), 12)
-                        local w = h * 0.58
-                        local x, y = sp.X - w * 0.5, topV.Y
+                        -- Project head-top and feet-bottom independently. A point behind or outside the camera
+                        -- returns invalid coordinates; silently feeding those into the box collapsed it.
+                        local headPos = data.Head and data.Head.Parent and data.Head.Position or (predPos + Vector3.new(0, 2.2, 0))
+                        local topV, topIn = Camera:WorldToViewportPoint(headPos + Vector3.new(0, 0.65, 0))
+                        local botV, botIn = Camera:WorldToViewportPoint(predPos - Vector3.new(0, 2.8, 0))
+                        local topOk = topIn and topV.Z > 0
+                        local botOk = botIn and botV.Z > 0
+                        if not topOk then topV = Vector3.new(sp.X, sp.Y - 26, sp.Z) end
+                        if not botOk then botV = Vector3.new(sp.X, sp.Y + 26, sp.Z) end
+                        local topY, botY = math.min(topV.Y, botV.Y), math.max(topV.Y, botV.Y)
+                        local h = math.clamp(botY - topY, 12, vp.Y * 0.92)
+                        local w = math.clamp(h * 0.58, 8, vp.X * 0.5)
+                        local x, y = sp.X - w * 0.5, topY
 
                         -- Box
                         if catCfg.Box and Config.ESP.BoxStyle == "Full" then
@@ -4111,6 +4186,10 @@ _G.__K1NGCHEEF_RR_CLEANUP = function()
     if Runtime.OldNamecall and Env.HookMeta then
         pcall(Env.HookMeta, game, "__namecall", Runtime.OldNamecall)
         Runtime.OldNamecall = nil
+    end
+    if Runtime.OldIndex and Env.HookMeta then
+        pcall(Env.HookMeta, game, "__index", Runtime.OldIndex)
+        Runtime.OldIndex = nil
     end
     for _, conn in ipairs(Runtime.Connections) do pcall(function() conn:Disconnect() end) end
     table.clear(Runtime.Connections)
