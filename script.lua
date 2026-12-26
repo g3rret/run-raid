@@ -552,6 +552,7 @@ local Runtime = {
     PlayerFlyRoot = nil,
     OldNamecall = nil,
     OldIndex = nil,
+    DrawingCount = 0,
 
     Drawings = {
         FOV = nil,
@@ -642,10 +643,16 @@ local function connect(signal, fn)
     return conn
 end
 
+-- Executor drawing objects are a scarce retained resource. Past the cap Drawing.new fails, so every
+-- consumer must treat nil as "skip this element" rather than indexing it and killing the whole engine.
+local MAX_DRAWINGS = 420
+
 local function newDrawing(kind, props)
     if not Env.HasDrawing then return nil end
+    if (Runtime.DrawingCount or 0) >= MAX_DRAWINGS then return nil end
     local ok, obj = pcall(Drawing.new, kind)
     if not ok or not obj then return nil end
+    Runtime.DrawingCount = (Runtime.DrawingCount or 0) + 1
     if props then
         for k, v in pairs(props) do
             pcall(function() obj[k] = v end)
@@ -655,7 +662,24 @@ local function newDrawing(kind, props)
 end
 
 local function removeDrawing(d)
-    if d then pcall(function() d:Remove() end) end
+    if d == nil or d == true or d == false then return end
+    pcall(function() d:Remove() end)
+    Runtime.DrawingCount = math.max(0, (Runtime.DrawingCount or 0) - 1)
+end
+
+-- Engine calls used to fail silently inside pcall, leaving drawings in their last visible state.
+-- Report each distinct engine failure once so a stuck element names its own cause in the console.
+local function safeCall(name, fn, ...)
+    local ok, err = pcall(fn, ...)
+    if ok then return end
+    local errors = Runtime.EngineErrors
+    if not errors then errors = {}; Runtime.EngineErrors = errors end
+    local key = name .. ": " .. tostring(err)
+    if not errors[key] and (Runtime.EngineErrorCount or 0) < 32 then
+        errors[key] = true
+        Runtime.EngineErrorCount = (Runtime.EngineErrorCount or 0) + 1
+        warn("[RobRaid] " .. key)
+    end
 end
 
 local function keyToString(key)
@@ -1066,11 +1090,13 @@ do
         Runtime.PlayerCache[plr] = nil
         local entry = Runtime.Drawings.Players[plr]
         if entry then
-            for _, v in pairs(entry) do
-                if type(v) == "table" then
-                    for _, d in pairs(v) do removeDrawing(d) end
-                else
-                    removeDrawing(v)
+            for k, v in pairs(entry) do
+                if k ~= "_Hidden" then
+                    if type(v) == "table" then
+                        for _, d in pairs(v) do removeDrawing(d) end
+                    else
+                        removeDrawing(v)
+                    end
                 end
             end
             Runtime.Drawings.Players[plr] = nil
@@ -1702,27 +1728,35 @@ do
         { "Torso", "Left Leg" }, { "Torso", "Right Leg" },
     }
 
+    -- Drawings for optional ESP parts are created on first use so disabled features don't exhaust
+    -- the executor's drawing pool (which silently freezes every ESP element once full).
+    local function entryDrawing(e, key, kind, props)
+        local d = e[key]
+        if d then return d end
+        d = newDrawing(kind, props)
+        e[key] = d
+        return d
+    end
+
+    local function entryList(e, key, count, kind, props)
+        local list = e[key]
+        if not list then list = {}; e[key] = list end
+        for i = 1, count do
+            if not list[i] then list[i] = newDrawing(kind, props) end
+        end
+        return list
+    end
+
     local function ensurePlayerEntry(plr)
         local e = Runtime.Drawings.Players[plr]
         if e then return e end
-        local corners, skel = {}, {}
-        for i = 1, 8 do corners[i] = newDrawing("Line", { Visible = false, Thickness = 1.5 }) end
-        for i = 1, #SKELETON_R15 do skel[i] = newDrawing("Line", { Visible = false, Thickness = 1.2 }) end
         e = {
-            BoxBg = newDrawing("Square", { Visible = false, Filled = true, Transparency = 0.16 }),
-            BoxOutline = newDrawing("Square", { Visible = false, Filled = false, Color = Color3.new(0, 0, 0), Thickness = 2.6 }),
-            Box = newDrawing("Square", { Visible = false, Filled = false, Thickness = 1.4 }),
-            Corners = corners,
-            Skeleton = skel,
             HealthBg = newDrawing("Line", { Visible = false, Thickness = 3.5, Color = Color3.new(0, 0, 0) }),
             HealthBar = newDrawing("Line", { Visible = false, Thickness = 1.8 }),
             LabelBg = newDrawing("Square", { Visible = false, Filled = true, Color = Color3.fromRGB(10, 10, 14), Transparency = 0.65 }),
             TopText = newDrawing("Text", { Visible = false, Center = true, Outline = true, Size = 12 }),
             BotText = newDrawing("Text", { Visible = false, Center = true, Outline = true, Size = 11 }),
             BadgeText = newDrawing("Text", { Visible = false, Center = true, Outline = true, Size = 11 }),
-            Snap = newDrawing("Line", { Visible = false, Thickness = 1.1 }),
-            Look = newDrawing("Line", { Visible = false, Thickness = 1.4, Color = Color3.fromRGB(255, 224, 96) }),
-            HeadDot = newDrawing("Circle", { Visible = false, Filled = true, Radius = 3.0 }),
             _Hidden = true,
         }
         Runtime.Drawings.Players[plr] = e
@@ -1756,7 +1790,7 @@ do
             { Vector2.new(x + w, y + h), Vector2.new(x + w, y + h - lh) },
         }
         for i = 1, 8 do
-            local l = corners[i]
+            local l = corners and corners[i]
             if l then
                 l.From = pts[i][1]
                 l.To = pts[i][2]
@@ -1775,11 +1809,12 @@ do
         local lowRes = Config.Settings.LowResourceMode
 
         for plr, data in pairs(Runtime.PlayerCache) do
-            local e = ensurePlayerEntry(plr)
+            local e = Runtime.Drawings.Players[plr]
             local char, hum, root = data.Character, data.Humanoid, data.Root
             if not espOn or not plr.Parent or plr.Character ~= char or not char or not char.Parent or not root or not root.Parent then
-                hideEntry(e)
+                if e then hideEntry(e) end
             else
+                if not e then e = ensurePlayerEntry(plr) end
                 local isDead = not hum or hum.Health <= 0
                 local isMate = data.IsMate == true
                 local role = data.Role or "Others"
@@ -1835,29 +1870,41 @@ do
 
                         -- Box
                         if catCfg.Box and Config.ESP.BoxStyle == "Full" then
-                            for _, c in ipairs(e.Corners) do if c then c.Visible = false end end
-                            e.BoxOutline.Position, e.BoxOutline.Size, e.BoxOutline.Transparency, e.BoxOutline.Visible = Vector2.new(x, y), Vector2.new(w, h), alpha, true
-                            e.Box.Position, e.Box.Size, e.Box.Color, e.Box.Thickness, e.Box.Transparency, e.Box.Visible = Vector2.new(x, y), Vector2.new(w, h), baseColor, Config.ESP.BoxThickness, alpha, true
+                            if e.Corners then for _, c in pairs(e.Corners) do if c then c.Visible = false end end end
+                            local outline = entryDrawing(e, "BoxOutline", "Square", { Visible = false, Filled = false, Color = Color3.new(0, 0, 0), Thickness = 2.6 })
+                            local box = entryDrawing(e, "Box", "Square", { Visible = false, Filled = false, Thickness = 1.4 })
+                            if outline then
+                                outline.Position, outline.Size, outline.Transparency, outline.Visible = Vector2.new(x, y), Vector2.new(w, h), alpha, true
+                            end
+                            if box then
+                                box.Position, box.Size, box.Color, box.Thickness, box.Transparency, box.Visible = Vector2.new(x, y), Vector2.new(w, h), baseColor, Config.ESP.BoxThickness, alpha, true
+                            end
                         elseif catCfg.Box and Config.ESP.BoxStyle == "Corner" then
-                            e.BoxOutline.Visible, e.Box.Visible = false, false
-                            drawCorners(e.Corners, x, y, w, h, baseColor, Config.ESP.BoxThickness, alpha)
+                            if e.BoxOutline then e.BoxOutline.Visible = false end
+                            if e.Box then e.Box.Visible = false end
+                            local corners = entryList(e, "Corners", 8, "Line", { Visible = false, Thickness = 1.5 })
+                            drawCorners(corners, x, y, w, h, baseColor, Config.ESP.BoxThickness, alpha)
                         else
-                            e.BoxOutline.Visible, e.Box.Visible = false, false
-                            for _, c in ipairs(e.Corners) do if c then c.Visible = false end end
+                            if e.BoxOutline then e.BoxOutline.Visible = false end
+                            if e.Box then e.Box.Visible = false end
+                            if e.Corners then for _, c in pairs(e.Corners) do if c then c.Visible = false end end end
                         end
 
                         -- Filled Box
                         if Config.ESP.FilledBox and catCfg.Box and Config.ESP.BoxStyle ~= "None" then
-                            e.BoxBg.Position, e.BoxBg.Size = Vector2.new(x, y), Vector2.new(w, h)
-                            e.BoxBg.Color = baseColor
-                            e.BoxBg.Transparency = Config.ESP.FillAlpha * alpha
-                            e.BoxBg.Visible = true
-                        else
+                            local bg = entryDrawing(e, "BoxBg", "Square", { Visible = false, Filled = true, Transparency = 0.16 })
+                            if bg then
+                                bg.Position, bg.Size = Vector2.new(x, y), Vector2.new(w, h)
+                                bg.Color = baseColor
+                                bg.Transparency = Config.ESP.FillAlpha * alpha
+                                bg.Visible = true
+                            end
+                        elseif e.BoxBg then
                             e.BoxBg.Visible = false
                         end
 
                         -- Health Bar
-                        if Config.ESP.HealthBar and catCfg.Health and hum then
+                        if Config.ESP.HealthBar and catCfg.Health and hum and e.HealthBg and e.HealthBar then
                             local pct = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
                             local bx = x - 5
                             e.HealthBg.From, e.HealthBg.To, e.HealthBg.Transparency, e.HealthBg.Visible = Vector2.new(bx, y + h), Vector2.new(bx, y), alpha, true
@@ -1866,7 +1913,8 @@ do
                             e.HealthBar.Transparency = alpha
                             e.HealthBar.Visible = true
                         else
-                            e.HealthBg.Visible, e.HealthBar.Visible = false, false
+                            if e.HealthBg then e.HealthBg.Visible = false end
+                            if e.HealthBar then e.HealthBar.Visible = false end
                         end
 
                         -- Top Label (Clan Tag + Nickname + Role)
@@ -1883,24 +1931,26 @@ do
 
                         if #topParts > 0 then
                             local txt = table.concat(topParts, " ")
-                            e.TopText.Text = txt
-                            e.TopText.Size = Config.ESP.TextSize
-                            e.TopText.Color = baseColor
-                            e.TopText.Transparency = alpha
-                            e.TopText.Position = Vector2.new(sp.X, y - Config.ESP.TextSize - 4)
-                            e.TopText.Visible = true
-                            if Config.ESP.LabelBackground and not lowRes then
+                            if e.TopText then
+                                e.TopText.Text = txt
+                                e.TopText.Size = Config.ESP.TextSize
+                                e.TopText.Color = baseColor
+                                e.TopText.Transparency = alpha
+                                e.TopText.Position = Vector2.new(sp.X, y - Config.ESP.TextSize - 4)
+                                e.TopText.Visible = true
+                            end
+                            if Config.ESP.LabelBackground and not lowRes and e.LabelBg then
                                 local tw = #txt * (Config.ESP.TextSize * 0.56) + 8
                                 e.LabelBg.Position = Vector2.new(sp.X - tw * 0.5, y - Config.ESP.TextSize - 5)
                                 e.LabelBg.Size = Vector2.new(tw, Config.ESP.TextSize + 3)
                                 e.LabelBg.Transparency = 0.55 * alpha
                                 e.LabelBg.Visible = true
-                            else
+                            elseif e.LabelBg then
                                 e.LabelBg.Visible = false
                             end
                         else
-                            e.TopText.Visible = false
-                            e.LabelBg.Visible = false
+                            if e.TopText then e.TopText.Visible = false end
+                            if e.LabelBg then e.LabelBg.Visible = false end
                         end
 
                         -- Bottom Label (Distance + Weapon/Held Item + Cargo/Coin + Threat)
@@ -1918,13 +1968,15 @@ do
                             table.insert(botParts, "T:" .. flags.Threat)
                         end
                         if #botParts > 0 then
-                            e.BotText.Text = table.concat(botParts, " | ")
-                            e.BotText.Size = math.max(Config.ESP.TextSize - 1, 10)
-                            e.BotText.Color = Color3.fromRGB(220, 224, 236)
-                            e.BotText.Transparency = alpha
-                            e.BotText.Position = Vector2.new(sp.X, y + h + 2)
-                            e.BotText.Visible = true
-                        else
+                            if e.BotText then
+                                e.BotText.Text = table.concat(botParts, " | ")
+                                e.BotText.Size = math.max(Config.ESP.TextSize - 1, 10)
+                                e.BotText.Color = Color3.fromRGB(220, 224, 236)
+                                e.BotText.Transparency = alpha
+                                e.BotText.Position = Vector2.new(sp.X, y + h + 2)
+                                e.BotText.Visible = true
+                            end
+                        elseif e.BotText then
                             e.BotText.Visible = false
                         end
 
@@ -1946,22 +1998,25 @@ do
                             if flags.Handcuffed then table.insert(badges, L("CuffedBadge")) end
                         end
                         if #badges > 0 then
-                            e.BadgeText.Text = table.concat(badges, " ")
-                            e.BadgeText.Size = math.max(Config.ESP.TextSize - 1, 10)
-                            e.BadgeText.Color = Config.UI.Theme.Warn
-                            e.BadgeText.Transparency = alpha
-                            e.BadgeText.Position = Vector2.new(sp.X, y + h + 15)
-                            e.BadgeText.Visible = true
-                        else
+                            if e.BadgeText then
+                                e.BadgeText.Text = table.concat(badges, " ")
+                                e.BadgeText.Size = math.max(Config.ESP.TextSize - 1, 10)
+                                e.BadgeText.Color = Config.UI.Theme.Warn
+                                e.BadgeText.Transparency = alpha
+                                e.BadgeText.Position = Vector2.new(sp.X, y + h + 15)
+                                e.BadgeText.Visible = true
+                            end
+                        elseif e.BadgeText then
                             e.BadgeText.Visible = false
                         end
 
-                        -- Skeleton (uses cached bone refs)
+                        -- Skeleton (uses cached bone refs; lines created only when skeleton display is on)
                         if (Config.ESP.Skeleton or catCfg.Skeleton) and not lowRes then
                             local links = bones.UpperTorso and SKELETON_R15 or SKELETON_R6
                             local skelCol = catCfg.SkeletonColor or Config.ESP.SkeletonColor
+                            local skel = entryList(e, "Skeleton", #SKELETON_R15, "Line", { Visible = false, Thickness = 1.2 })
                             for i = 1, #SKELETON_R15 do
-                                local l = e.Skeleton[i]
+                                local l = skel[i]
                                 local pair = links[i]
                                 if l and pair then
                                     local pA, pB = bones[pair[1]], bones[pair[2]]
@@ -1977,38 +2032,47 @@ do
                                     l.Visible = false
                                 end
                             end
-                        else
-                            for _, l in ipairs(e.Skeleton) do if l and l.Visible then l.Visible = false end end
+                        elseif e.Skeleton then
+                            for _, l in pairs(e.Skeleton) do if l and l.Visible then l.Visible = false end end
                         end
 
                         -- Head Dot
                         if catCfg.HeadDot and data.Head then
-                            local hp, hv = Camera:WorldToViewportPoint(data.Head.Position)
-                            if hv and hp.Z > 0 then
-                                e.HeadDot.Position, e.HeadDot.Color, e.HeadDot.Transparency, e.HeadDot.Visible = Vector2.new(hp.X, hp.Y), baseColor, alpha, true
-                            else e.HeadDot.Visible = false end
-                        else
+                            local dot = entryDrawing(e, "HeadDot", "Circle", { Visible = false, Filled = true, Radius = 3.0 })
+                            if dot then
+                                local hp, hv = Camera:WorldToViewportPoint(data.Head.Position)
+                                if hv and hp.Z > 0 then
+                                    dot.Position, dot.Color, dot.Transparency, dot.Visible = Vector2.new(hp.X, hp.Y), baseColor, alpha, true
+                                else dot.Visible = false end
+                            end
+                        elseif e.HeadDot then
                             e.HeadDot.Visible = false
                         end
 
                         -- Look Direction
                         if Config.ESP.LookDirection and data.Head and not lowRes then
-                            local h1, v1 = Camera:WorldToViewportPoint(data.Head.Position)
-                            local h2, v2 = Camera:WorldToViewportPoint(data.Head.Position + data.Head.CFrame.LookVector * 5)
-                            if v1 and v2 and h1.Z > 0 and h2.Z > 0 then
-                                e.Look.From, e.Look.To, e.Look.Transparency, e.Look.Visible = Vector2.new(h1.X, h1.Y), Vector2.new(h2.X, h2.Y), alpha, true
-                            else e.Look.Visible = false end
-                        else
+                            local lookLine = entryDrawing(e, "Look", "Line", { Visible = false, Thickness = 1.4, Color = Color3.fromRGB(255, 224, 96) })
+                            if lookLine then
+                                local h1, v1 = Camera:WorldToViewportPoint(data.Head.Position)
+                                local h2, v2 = Camera:WorldToViewportPoint(data.Head.Position + data.Head.CFrame.LookVector * 5)
+                                if v1 and v2 and h1.Z > 0 and h2.Z > 0 then
+                                    lookLine.From, lookLine.To, lookLine.Transparency, lookLine.Visible = Vector2.new(h1.X, h1.Y), Vector2.new(h2.X, h2.Y), alpha, true
+                                else lookLine.Visible = false end
+                            end
+                        elseif e.Look then
                             e.Look.Visible = false
                         end
 
                         -- Snaplines
                         local snapMode = Config.ESP.Snaplines
                         if (snapMode ~= "None" or catCfg.Snapline) and snapMode ~= "None" then
-                            local fromY = (snapMode == "Top" and 0) or (snapMode == "Center" and vp.Y * 0.5) or vp.Y
-                            e.Snap.From, e.Snap.To = Vector2.new(vp.X * 0.5, fromY), Vector2.new(sp.X, y + h)
-                            e.Snap.Color, e.Snap.Transparency, e.Snap.Visible = baseColor, 0.55 * alpha, true
-                        else
+                            local snapLine = entryDrawing(e, "Snap", "Line", { Visible = false, Thickness = 1.1 })
+                            if snapLine then
+                                local fromY = (snapMode == "Top" and 0) or (snapMode == "Center" and vp.Y * 0.5) or vp.Y
+                                snapLine.From, snapLine.To = Vector2.new(vp.X * 0.5, fromY), Vector2.new(sp.X, y + h)
+                                snapLine.Color, snapLine.Transparency, snapLine.Visible = baseColor, 0.55 * alpha, true
+                            end
+                        elseif e.Snap then
                             e.Snap.Visible = false
                         end
                     end
@@ -2207,27 +2271,35 @@ do
 
         -- Total Loot Value One-Line Summary
         if Config.World.TotalLootSummary and espOn then
-            if not Runtime.Drawings.LootSummaryText then
-                Runtime.Drawings.LootSummaryText = newDrawing("Text", { Visible = false, Size = 13, Center = true, Outline = true, Color = Config.UI.Theme.Good })
+            local sum = Runtime.Drawings.LootSummaryText
+            if not sum then
+                sum = newDrawing("Text", { Visible = false, Size = 13, Center = true, Outline = true, Color = Config.UI.Theme.Good })
+                Runtime.Drawings.LootSummaryText = sum
             end
-            local vp = Camera.ViewportSize
-            Runtime.Drawings.LootSummaryText.Text = string.format("%s: $%d", L("TotalLoot"), totalLootVal)
-            Runtime.Drawings.LootSummaryText.Position = Vector2.new(vp.X * 0.5, 42)
-            Runtime.Drawings.LootSummaryText.Visible = true
+            if sum then
+                local vp = Camera.ViewportSize
+                sum.Text = string.format("%s: $%d", L("TotalLoot"), totalLootVal)
+                sum.Position = Vector2.new(vp.X * 0.5, 42)
+                sum.Visible = true
+            end
         elseif Runtime.Drawings.LootSummaryText then
             Runtime.Drawings.LootSummaryText.Visible = false
         end
 
         -- Grenade Warning Banner
         if nearestGrenadeInfo and Config.World.GrenadeWarning and not Config.Misc.PanicMode then
-            if not Runtime.Drawings.GrenadeWarnText then
-                Runtime.Drawings.GrenadeWarnText = newDrawing("Text", { Visible = false, Size = 16, Center = true, Outline = true, Color = Color3.fromRGB(255, 72, 62) })
+            local warn = Runtime.Drawings.GrenadeWarnText
+            if not warn then
+                warn = newDrawing("Text", { Visible = false, Size = 16, Center = true, Outline = true, Color = Color3.fromRGB(255, 72, 62) })
+                Runtime.Drawings.GrenadeWarnText = warn
             end
-            local vp = Camera.ViewportSize
-            local rem = math.max(0, nearestGrenadeInfo.FuseTime - (os.clock() - nearestGrenadeInfo.CreatedAt))
-            Runtime.Drawings.GrenadeWarnText.Text = string.format("! %s (%.1fm | %.1fs) !", L("GrenadeWarn"), nearestGrenadeDist, rem)
-            Runtime.Drawings.GrenadeWarnText.Position = Vector2.new(vp.X * 0.5, vp.Y * 0.22)
-            Runtime.Drawings.GrenadeWarnText.Visible = true
+            if warn then
+                local vp = Camera.ViewportSize
+                local rem = math.max(0, nearestGrenadeInfo.FuseTime - (os.clock() - nearestGrenadeInfo.CreatedAt))
+                warn.Text = string.format("! %s (%.1fm | %.1fs) !", L("GrenadeWarn"), nearestGrenadeDist, rem)
+                warn.Position = Vector2.new(vp.X * 0.5, vp.Y * 0.22)
+                warn.Visible = true
+            end
         elseif Runtime.Drawings.GrenadeWarnText then
             Runtime.Drawings.GrenadeWarnText.Visible = false
         end
@@ -2245,18 +2317,20 @@ do
                 line = newDrawing("Line", { Visible = false, Thickness = 1.6 })
                 Runtime.Drawings.ShotRays[i] = line
             end
-            local shot = Runtime.RecentShots[i]
-            if shot and Config.World.RecentShots and not Config.Misc.PanicMode and (not shot.IsAlly or Config.World.IncludeAlliesArrows) then
-                local s1, v1 = Camera:WorldToViewportPoint(shot.Origin)
-                local s2, v2 = Camera:WorldToViewportPoint(shot.EndPos)
-                if v1 and v2 and s1.Z > 0 and s2.Z > 0 then
-                    line.From, line.To = Vector2.new(s1.X, s1.Y), Vector2.new(s2.X, s2.Y)
-                    line.Color = shot.Color
-                    line.Transparency = math.clamp(1 - ((now - shot.CreatedAt) / math.max(Config.World.RecentShotLifetime, 0.1)), 0.1, 1)
-                    line.Visible = true
-                else line.Visible = false end
-            else
-                line.Visible = false
+            if line then
+                local shot = Runtime.RecentShots[i]
+                if shot and Config.World.RecentShots and not Config.Misc.PanicMode and (not shot.IsAlly or Config.World.IncludeAlliesArrows) then
+                    local s1, v1 = Camera:WorldToViewportPoint(shot.Origin)
+                    local s2, v2 = Camera:WorldToViewportPoint(shot.EndPos)
+                    if v1 and v2 and s1.Z > 0 and s2.Z > 0 then
+                        line.From, line.To = Vector2.new(s1.X, s1.Y), Vector2.new(s2.X, s2.Y)
+                        line.Color = shot.Color
+                        line.Transparency = math.clamp(1 - ((now - shot.CreatedAt) / math.max(Config.World.RecentShotLifetime, 0.1)), 0.1, 1)
+                        line.Visible = true
+                    else line.Visible = false end
+                else
+                    line.Visible = false
+                end
             end
         end
 
@@ -2272,15 +2346,17 @@ do
                 lbl = newDrawing("Text", { Visible = false, Size = 12, Outline = true, Center = false })
                 Runtime.Drawings.KillFeed[i] = lbl
             end
-            local kf = Runtime.KillFeedEntries[i]
-            if kf and Config.World.KillFeed and not Config.Misc.PanicMode then
-                local vp = Camera.ViewportSize
-                lbl.Text = kf.Text
-                lbl.Color = kf.Color
-                lbl.Position = Vector2.new(vp.X - 240, 68 + (i - 1) * 16)
-                lbl.Visible = true
-            else
-                lbl.Visible = false
+            if lbl then
+                local kf = Runtime.KillFeedEntries[i]
+                if kf and Config.World.KillFeed and not Config.Misc.PanicMode then
+                    local vp = Camera.ViewportSize
+                    lbl.Text = kf.Text
+                    lbl.Color = kf.Color
+                    lbl.Position = Vector2.new(vp.X - 240, 68 + (i - 1) * 16)
+                    lbl.Visible = true
+                else
+                    lbl.Visible = false
+                end
             end
         end
 
@@ -2302,16 +2378,18 @@ do
                             tri = newDrawing("Triangle", { Visible = false, Filled = true })
                             Runtime.Drawings.Arrows[arrowIdx] = tri
                         end
-                        local rel = Camera.CFrame:PointToObjectSpace(root.Position)
-                        local ang = math.atan2(rel.X, -rel.Z)
-                        local dir = Vector2.new(math.sin(ang), -math.cos(ang))
-                        local pos = center + dir * ringR
-                        local perp = Vector2.new(-dir.Y, dir.X)
-                        tri.PointA = pos + dir * 10
-                        tri.PointB = pos - dir * 6 + perp * 6
-                        tri.PointC = pos - dir * 6 - perp * 6
-                        tri.Color = GameState.IsTeammate(plr) and Config.ESP.AllyColor or Config.World.ArrowColor
-                        tri.Visible = true
+                        if tri then
+                            local rel = Camera.CFrame:PointToObjectSpace(root.Position)
+                            local ang = math.atan2(rel.X, -rel.Z)
+                            local dir = Vector2.new(math.sin(ang), -math.cos(ang))
+                            local pos = center + dir * ringR
+                            local perp = Vector2.new(-dir.Y, dir.X)
+                            tri.PointA = pos + dir * 10
+                            tri.PointB = pos - dir * 6 + perp * 6
+                            tri.PointC = pos - dir * 6 - perp * 6
+                            tri.Color = GameState.IsTeammate(plr) and Config.ESP.AllyColor or Config.World.ArrowColor
+                            tri.Visible = true
+                        end
                     end
                 end
             end
@@ -2357,14 +2435,15 @@ do
     end
 
     local function getDotSlot(idx)
-        if not R.Dots[idx] then
-            R.Dots[idx] = {
-                Dot = newDrawing("Circle", { Visible = false, Filled = true, NumSides = 16 }),
-                Label = newDrawing("Text", { Visible = false, Size = 10, Center = true, Outline = true }),
-                Ring = newDrawing("Circle", { Visible = false, Filled = false, NumSides = 24, Thickness = 1.2 }),
-            }
+        local slot = R.Dots[idx]
+        if not slot then slot = {}; R.Dots[idx] = slot end
+        if not slot.Dot then
+            slot.Dot = newDrawing("Circle", { Visible = false, Filled = true, NumSides = 16 })
         end
-        return R.Dots[idx]
+        if not slot.Label then
+            slot.Label = newDrawing("Text", { Visible = false, Size = 10, Center = true, Outline = true })
+        end
+        return slot
     end
 
     function RadarEngine.Update()
@@ -2374,6 +2453,9 @@ do
         end
         local localRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
         if not localRoot then hideAll(); return end
+        if not (R.Bg and R.Border and R.CircleBg and R.CircleBorder and R.Center and R.Count) then
+            hideAll(); return
+        end
         R._Hidden = false
 
         local vp = Camera.ViewportSize
@@ -2406,10 +2488,13 @@ do
                 { Vector2.new(ox, center.Y), Vector2.new(ox + sz, center.Y) },
             }
             for i = 1, 2 do
-                R.Grid[i].From, R.Grid[i].To = lines[i][1], lines[i][2]
-                R.Grid[i].Color = borderCol
-                R.Grid[i].Transparency = 0.45 * Config.Radar.Opacity
-                R.Grid[i].Visible = true
+                local g = R.Grid[i]
+                if g then
+                    g.From, g.To = lines[i][1], lines[i][2]
+                    g.Color = borderCol
+                    g.Transparency = 0.45 * Config.Radar.Opacity
+                    g.Visible = true
+                end
             end
         else
             for _, l in ipairs(R.Grid) do if l then l.Visible = false end end
@@ -2418,11 +2503,14 @@ do
         -- Rings / Distance Rings
         if Config.Radar.Rings or Config.Radar.DistanceRings then
             for i = 1, 3 do
-                R.Rings[i].Position = center
-                R.Rings[i].Radius = radius * (i / 3)
-                R.Rings[i].Color = borderCol
-                R.Rings[i].Transparency = 0.35 * Config.Radar.Opacity
-                R.Rings[i].Visible = true
+                local ring = R.Rings[i]
+                if ring then
+                    ring.Position = center
+                    ring.Radius = radius * (i / 3)
+                    ring.Color = borderCol
+                    ring.Transparency = 0.35 * Config.Radar.Opacity
+                    ring.Visible = true
+                end
             end
         else
             for _, r in ipairs(R.Rings) do if r then r.Visible = false end end
@@ -2441,11 +2529,14 @@ do
                 local rx = v.X * cosY - v.Y * sinY
                 local ry = v.X * sinY + v.Y * cosY
                 local cp = center + Vector2.new(rx, ry) * (radius - 10)
-                R.Cardinals[i].Text = d[1]
-                R.Cardinals[i].Position = cp - Vector2.new(0, 5)
-                R.Cardinals[i].Color = Config.UI.Theme.SubText
-                R.Cardinals[i].Transparency = Config.Radar.Opacity
-                R.Cardinals[i].Visible = true
+                local car = R.Cardinals[i]
+                if car then
+                    car.Text = d[1]
+                    car.Position = cp - Vector2.new(0, 5)
+                    car.Color = Config.UI.Theme.SubText
+                    car.Transparency = Config.Radar.Opacity
+                    car.Visible = true
+                end
             end
         else
             for _, c in ipairs(R.Cardinals) do if c then c.Visible = false end end
@@ -2456,11 +2547,14 @@ do
             local halfFov = math.rad(Config.Radar.ConeFOV * 0.5)
             local baseAng = Config.Radar.RotateWithPlayer and -math.pi * 0.5 or (math.atan2(camLook.Z, camLook.X))
             for i = 1, 2 do
-                local a = baseAng + (i == 1 and -halfFov or halfFov)
-                R.Cone[i].From = center
-                R.Cone[i].To = center + Vector2.new(math.cos(a), math.sin(a)) * (radius * 0.55)
-                R.Cone[i].Transparency = 0.45 * Config.Radar.Opacity
-                R.Cone[i].Visible = true
+                local coneLine = R.Cone[i]
+                if coneLine then
+                    local a = baseAng + (i == 1 and -halfFov or halfFov)
+                    coneLine.From = center
+                    coneLine.To = center + Vector2.new(math.cos(a), math.sin(a)) * (radius * 0.55)
+                    coneLine.Transparency = 0.45 * Config.Radar.Opacity
+                    coneLine.Visible = true
+                end
             end
         else
             for _, l in ipairs(R.Cone) do if l then l.Visible = false end end
@@ -2507,15 +2601,17 @@ do
                         ea = newDrawing("Triangle", { Visible = false, Filled = true })
                         R.EdgeArrows[edgeIdx] = ea
                     end
-                    local dir = rel.Unit
-                    local perp = Vector2.new(-dir.Y, dir.X)
-                    local ep = center + rel
-                    ea.PointA = ep + dir * 4
-                    ea.PointB = ep - dir * 4 + perp * 3.5
-                    ea.PointC = ep - dir * 4 - perp * 3.5
-                    ea.Color = col
-                    ea.Transparency = Config.Radar.Opacity
-                    ea.Visible = true
+                    if ea then
+                        local dir = rel.Unit
+                        local perp = Vector2.new(-dir.Y, dir.X)
+                        local ep = center + rel
+                        ea.PointA = ep + dir * 4
+                        ea.PointB = ep - dir * 4 + perp * 3.5
+                        ea.PointC = ep - dir * 4 - perp * 3.5
+                        ea.Color = col
+                        ea.Transparency = Config.Radar.Opacity
+                        ea.Visible = true
+                    end
                 end
                 return
             end
@@ -2524,21 +2620,29 @@ do
             if dotIdx >= 64 then return end
             dotIdx = dotIdx + 1
             local slot = getDotSlot(dotIdx)
+            if not slot then return end
             local dp = center + rel
             local dotR = math.clamp(Config.Radar.DotMinSize + (1 - math.clamp(dist2D / Config.Radar.Range, 0, 1)) * (Config.Radar.DotMaxSize - Config.Radar.DotMinSize), 2, 10)
-            slot.Dot.Position = dp
-            slot.Dot.Radius = dotR
-            slot.Dot.Color = col
-            slot.Dot.Transparency = Config.Radar.Opacity
-            slot.Dot.Visible = true
+            if slot.Dot then
+                slot.Dot.Position = dp
+                slot.Dot.Radius = dotR
+                slot.Dot.Color = col
+                slot.Dot.Transparency = Config.Radar.Opacity
+                slot.Dot.Visible = true
+            end
 
             if isGrenade and Config.Radar.Filters.GrenadeDangerRings then
-                slot.Ring.Position = dp
-                slot.Ring.Radius = math.max(Config.World.GrenadeWarningRadius * scale, 6)
-                slot.Ring.Color = Config.Radar.Colors.Grenade
-                slot.Ring.Transparency = 0.6 * Config.Radar.Opacity
-                slot.Ring.Visible = true
-            else
+                if not slot.Ring then
+                    slot.Ring = newDrawing("Circle", { Visible = false, Filled = false, NumSides = 24, Thickness = 1.2 })
+                end
+                if slot.Ring then
+                    slot.Ring.Position = dp
+                    slot.Ring.Radius = math.max(Config.World.GrenadeWarningRadius * scale, 6)
+                    slot.Ring.Color = Config.Radar.Colors.Grenade
+                    slot.Ring.Transparency = 0.6 * Config.Radar.Opacity
+                    slot.Ring.Visible = true
+                end
+            elseif slot.Ring then
                 slot.Ring.Visible = false
             end
 
@@ -2553,12 +2657,14 @@ do
                 table.insert(txtParts, labelStr)
             end
             if #txtParts > 0 then
-                slot.Label.Text = table.concat(txtParts, " ")
-                slot.Label.Position = dp + Vector2.new(0, dotR + 2)
-                slot.Label.Color = col
-                slot.Label.Transparency = Config.Radar.Opacity
-                slot.Label.Visible = true
-            else
+                if slot.Label then
+                    slot.Label.Text = table.concat(txtParts, " ")
+                    slot.Label.Position = dp + Vector2.new(0, dotR + 2)
+                    slot.Label.Color = col
+                    slot.Label.Transparency = Config.Radar.Opacity
+                    slot.Label.Visible = true
+                end
+            elseif slot.Label then
                 slot.Label.Visible = false
             end
         end
@@ -2597,20 +2703,25 @@ do
 
         for i = dotIdx + 1, #R.Dots do
             local slot = R.Dots[i]
-            if slot.Dot.Visible then slot.Dot.Visible = false end
-            if slot.Label.Visible then slot.Label.Visible = false end
-            if slot.Ring.Visible then slot.Ring.Visible = false end
+            if slot then
+                if slot.Dot and slot.Dot.Visible then slot.Dot.Visible = false end
+                if slot.Label and slot.Label.Visible then slot.Label.Visible = false end
+                if slot.Ring and slot.Ring.Visible then slot.Ring.Visible = false end
+            end
         end
         for i = edgeIdx + 1, #R.EdgeArrows do
-            if R.EdgeArrows[i].Visible then R.EdgeArrows[i].Visible = false end
+            local ea = R.EdgeArrows[i]
+            if ea and ea.Visible then ea.Visible = false end
         end
 
-        if Config.Radar.EntityCount then
-            R.Count.Text = string.format("Contacts: %d", entityCount)
-            R.Count.Position = Vector2.new(ox + 4, oy + sz + 4)
-            R.Count.Visible = true
-        else
-            R.Count.Visible = false
+        if R.Count then
+            if Config.Radar.EntityCount then
+                R.Count.Text = string.format("Contacts: %d", entityCount)
+                R.Count.Position = Vector2.new(ox + 4, oy + sz + 4)
+                R.Count.Visible = true
+            else
+                R.Count.Visible = false
+            end
         end
     end
 end
@@ -4136,10 +4247,10 @@ RunService:BindToRenderStep(RENDER_STEP_NAME, Enum.RenderPriority.Camera.Value +
         Config.Misc.PlayerFly = Runtime.BindStates.PlayerFly.Holding
     end
 
-    pcall(MiscEngine.EnsureCameraFollow)
-    pcall(CombatEngine.Step)
-    pcall(MiscEngine.UpdateMovement, dt)
-    pcall(MiscEngine.UpdateHUD)
+    safeCall("EnsureCameraFollow", MiscEngine.EnsureCameraFollow)
+    safeCall("CombatEngine.Step", CombatEngine.Step)
+    safeCall("MiscEngine.UpdateMovement", MiscEngine.UpdateMovement, dt)
+    safeCall("MiscEngine.UpdateHUD", MiscEngine.UpdateHUD)
 
     local now = os.clock()
     local lowRes = Config.Settings.LowResourceMode
@@ -4148,23 +4259,23 @@ RunService:BindToRenderStep(RENDER_STEP_NAME, Enum.RenderPriority.Camera.Value +
 
     if playerStep == 0 or (now - lowResAccum) >= playerStep then
         lowResAccum = now
-        pcall(VisualsEngine.UpdatePlayers)
-        pcall(VisualsEngine.UpdateWorld)
+        safeCall("VisualsEngine.UpdatePlayers", VisualsEngine.UpdatePlayers)
+        safeCall("VisualsEngine.UpdateWorld", VisualsEngine.UpdateWorld)
     end
 
     if (now - Runtime.LastRadarTick) >= radarStep then
         Runtime.LastRadarTick = now
-        pcall(RadarEngine.Update)
+        safeCall("RadarEngine.Update", RadarEngine.Update)
     end
 
     if (now - Runtime.LastFlagTick) >= 0.25 then
         Runtime.LastFlagTick = now
-        pcall(CacheEngine.RefreshPlayerStates)
+        safeCall("CacheEngine.RefreshPlayerStates", CacheEngine.RefreshPlayerStates)
     end
 
     if (now - Runtime.LastSlowTick) >= 0.45 then
         Runtime.LastSlowTick = now
-        pcall(VisualsEngine.UpdateChams)
+        safeCall("VisualsEngine.UpdateChams", VisualsEngine.UpdateChams)
         for inst, info in pairs(Runtime.WorldCache) do
             if inst.Parent then
                 info.Empty = GameState.IsEmptyWorld(inst)
@@ -4174,7 +4285,7 @@ RunService:BindToRenderStep(RENDER_STEP_NAME, Enum.RenderPriority.Camera.Value +
 
     if Config.Settings.AutoSave and (now - Runtime.LastAutoSave) >= Config.Settings.AutoSaveInterval then
         Runtime.LastAutoSave = now
-        pcall(ConfigIO.SaveProfile, Config.Settings.ProfileName)
+        safeCall("ConfigIO.SaveProfile", ConfigIO.SaveProfile, Config.Settings.ProfileName)
     end
 end)
 
